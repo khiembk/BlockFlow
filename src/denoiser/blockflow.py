@@ -62,6 +62,10 @@ class RolloutTrace:
     num_rounds: int
 
 
+FLOW_SCOPES = ("all_remaining", "next_block_only")
+ACTIVE_ATTENTION_MODES = ("isolated_blocks", "joint_bidirectional", "block_causal")
+
+
 class AdaptiveBlockFlowConfig(DenoiserConfig):
     """Config for Adaptive BlockFlow (Stage 1)."""
 
@@ -70,12 +74,25 @@ class AdaptiveBlockFlowConfig(DenoiserConfig):
         commit_size: int = 1,
         sampling_eps: float = 1e-3,
         window_size: Optional[int] = None,
+        flow_scope: str = "all_remaining",
+        active_attention: str = "isolated_blocks",
         **kwargs: Any,
     ):
         super().__init__(**kwargs)
         self.commit_size = commit_size
         self.sampling_eps = sampling_eps
         self.window_size = window_size
+        if flow_scope not in FLOW_SCOPES:
+            raise ValueError(
+                f"flow_scope must be one of {FLOW_SCOPES}, got {flow_scope!r}"
+            )
+        if active_attention not in ACTIVE_ATTENTION_MODES:
+            raise ValueError(
+                f"active_attention must be one of {ACTIVE_ATTENTION_MODES}, "
+                f"got {active_attention!r}"
+            )
+        self.flow_scope = flow_scope
+        self.active_attention = active_attention
 
 
 class AdaptiveBlockFlow(Denoiser):
@@ -98,15 +115,35 @@ class AdaptiveBlockFlow(Denoiser):
     context_mask)` convention (every remaining target position gets gradient
     every step, not just a narrow window).
 
-    Each block (`commit_size` contiguous active positions) within the active
-    span is independently noised at its own sampled flow time, rather than
-    the whole active span sharing one scalar t -- another BD3LM/SetDLM-style
-    density trick (one forward pass teaches many different "how corrupted is
-    this block" lessons at once). To stay consistent, active-to-active
-    attention is isolated per block (a block being denoised never attends to
-    a sibling block's different, unrelated noise level -- it only ever sees
-    the clean prefix and its own block, exactly like `generate`'s per-round
-    behavior, which was narrowed to one block at a time to match).
+    `flow_scope` (spec Algorithm 2 vs. this repo's prior one-block generation
+    cap) controls how much of the active span `generate` actually solves each
+    round:
+      - `"all_remaining"` (spec-compliant default): every round solves the
+        flow over *all* not-yet-committed positions; only the first
+        `commit_size` of them are committed, the rest are discarded and
+        freshly redrawn next round.
+      - `"next_block_only"` (legacy, preserved for reproducing prior results):
+        each round narrows the active span to just the next `commit_size`
+        positions, exactly as this class originally did.
+
+    `active_attention` names which active-to-active attention contract
+    training (and, via the same masks, all-remaining generation) uses:
+      - `"isolated_blocks"` (default, this class's original/legacy regime):
+        each block (`commit_size` contiguous active positions) within the
+        active span is independently noised at its own sampled flow time
+        (BD3LM/SetDLM-style density trick: one forward pass teaches many
+        different "how corrupted is this block" lessons at once), and
+        active-to-active attention is isolated per block -- a block being
+        denoised never attends to a sibling block's different, unrelated
+        noise level.
+      - `"joint_bidirectional"`: the whole active span shares one flow time
+        and attends freely to every other active position (this is
+        `AdaptiveBlockFlowEmbed`'s original/legacy regime, now named and
+        shared rather than implicit).
+      - `"block_causal"`: per-block independent times as in `isolated_blocks`,
+        but a block may additionally attend to all *earlier* active blocks
+        (not later ones) -- an optional research ablation, untrained/
+        unvalidated beyond mask-contract unit tests.
     """
 
     config_class = AdaptiveBlockFlowConfig
@@ -121,6 +158,8 @@ class AdaptiveBlockFlow(Denoiser):
         self.commit_size = config.commit_size
         self.sampling_eps = config.sampling_eps
         self.window_size = config.window_size
+        self.flow_scope = config.flow_scope
+        self.active_attention = config.active_attention
         # See src/denoiser/time_reparam.py: for this vocab size, raw
         # interpolation time t is NOT uniform in task difficulty -- most of
         # [0,1] is either trivial or unsolvable. Sampling (training) and
@@ -149,6 +188,42 @@ class AdaptiveBlockFlow(Denoiser):
         return torch.div(
             active_rank.clamp(min=0), commit_size, rounding_mode="floor"
         )
+
+    def _sample_active_flow_time(
+        self, active_mask: torch.BoolTensor, block_idx: torch.LongTensor
+    ) -> torch.FloatTensor:
+        """Samples flow time t for the active span according to
+        `self.active_attention` (shared by `AdaptiveBlockFlow` and
+        `AdaptiveBlockFlowEmbed`, whose `_prepare_inputs` differ only in what
+        continuous representation they build on top of this time):
+
+          - `"joint_bidirectional"`: one shared tau/t per example, shape (B,)
+            (the whole active span is a single coupled denoising problem at
+            one flow time; `EmbeddingSpaceContinuousDIT`'s AdaLN only supports
+            this per-batch-scalar form, not a per-position one).
+          - `"isolated_blocks"` / `"block_causal"`: independent tau/t per
+            block (BD3LM/SetDLM-style density trick), shape (B, L), gathered
+            per-position via `block_idx`.
+
+        Sampled uniformly in tau (task-difficulty) space, not raw t -- see
+        `_time_reparam` / time_reparam.py.
+        """
+        device = active_mask.device
+        batch_size, seq_len = active_mask.shape
+        if self.active_attention == "joint_bidirectional":
+            tau = (
+                torch.rand(batch_size, device=device) * (1 - 2 * self.sampling_eps)
+                + self.sampling_eps
+            )
+            return self._time_reparam.tau_to_t(tau)
+        max_blocks = (seq_len + self.commit_size - 1) // self.commit_size
+        tau_per_block = (
+            torch.rand(batch_size, max_blocks, device=device)
+            * (1 - 2 * self.sampling_eps)
+            + self.sampling_eps
+        )
+        t_per_block = self._time_reparam.tau_to_t(tau_per_block)
+        return torch.gather(t_per_block, dim=1, index=block_idx)
 
     # ------------------------------------------------------------------
     # Training
@@ -237,21 +312,10 @@ class AdaptiveBlockFlow(Denoiser):
         )
         block_idx = self._active_block_idx(active_mask, self.commit_size)
 
-        # Continuous interpolant (spec Eq. 1). Each block within the active
-        # span gets its own independently-sampled flow time (BD3LM/SetDLM-style
-        # per-block noise diversity -- every block is a different "how corrupted
-        # is this" lesson in the same forward pass), rather than one shared t
-        # for the whole active span. Sampled uniformly in tau (task-difficulty)
-        # space, not raw t -- see `_time_reparam` / time_reparam.py.
+        # Continuous interpolant (spec Eq. 1). See `_sample_active_flow_time`
+        # for how t is sampled per `self.active_attention`.
         if t is None:
-            max_blocks = (seq_len + self.commit_size - 1) // self.commit_size
-            tau_per_block = (
-                torch.rand(batch_size, max_blocks, device=device)
-                * (1 - 2 * self.sampling_eps)
-                + self.sampling_eps
-            )
-            t_per_block = self._time_reparam.tau_to_t(tau_per_block)
-            t = torch.gather(t_per_block, dim=1, index=block_idx)
+            t = self._sample_active_flow_time(active_mask, block_idx)
         t = t.to(torch.float32)
         x0_noise = torch.randn(
             batch_size, seq_len, self.vocab_size, device=device, dtype=torch.float32
@@ -273,6 +337,7 @@ class AdaptiveBlockFlow(Denoiser):
             active_mask=active_mask,
             position_idx=position_idx,
             block_idx=block_idx,
+            active_attention=self.active_attention,
         )
         bool_mask = bool_mask & attention_mask[:, None, :]
         float_mask = self._preprocess_attention_mask(
@@ -299,20 +364,26 @@ class AdaptiveBlockFlow(Denoiser):
         active_mask: torch.BoolTensor,
         position_idx: torch.LongTensor,
         block_idx: Optional[torch.LongTensor] = None,
+        active_attention: str = "isolated_blocks",
     ) -> torch.BoolTensor:
         """Three-way source/committed/active attention contract (spec Section 6.1).
 
         clean queries may only attend causally to earlier-or-equal clean keys
         (source always precedes committed targets, and committed targets are
         ordered by their absolute position under left-to-right commitment);
-        active queries attend to all clean keys and, if `block_idx` is given,
-        only to active keys in their OWN block (BD3LM-style isolation -- a
-        block being independently denoised at its own flow time must never
-        peek at a sibling block's different, unrelated noise level, which
-        never happens at generation time either). `block_idx=None` (default)
-        preserves the original unrestricted active-sees-all-active behavior,
-        used by `AdaptiveBlockFlowEmbed` and anywhere a single shared flow
-        time is used for the whole active span.
+        active queries always attend to all clean keys (spec: "preserve a path
+        where active queries can attend to all committed positions"). Active-
+        to-active attention is further restricted by `active_attention`
+        (requires `block_idx` for `"isolated_blocks"`/`"block_causal"`):
+          - `"isolated_blocks"`: only to active keys in the SAME block
+            (BD3LM-style isolation -- a block being independently denoised at
+            its own flow time must never peek at a sibling block's different,
+            unrelated noise level).
+          - `"block_causal"`: to active keys in the same block OR any EARLIER
+            block (later blocks, i.e. blocks further from commitment, are
+            invisible to an earlier block).
+          - `"joint_bidirectional"`: unrestricted (every active position
+            attends to every other active position); `block_idx` is unused.
         """
         causal_among_clean = position_idx[:, None, :] <= position_idx[:, :, None]
         clean_q = clean_mask[:, :, None]
@@ -320,9 +391,22 @@ class AdaptiveBlockFlow(Denoiser):
         active_q = active_mask[:, :, None]
         active_k = active_mask[:, None, :]
         active_active = active_q & active_k
-        if block_idx is not None:
+        if active_attention == "joint_bidirectional":
+            pass
+        elif active_attention == "isolated_blocks":
+            assert block_idx is not None, "isolated_blocks requires block_idx"
             same_block = block_idx[:, :, None] == block_idx[:, None, :]
             active_active = active_active & same_block
+        elif active_attention == "block_causal":
+            assert block_idx is not None, "block_causal requires block_idx"
+            query_block = block_idx[:, :, None]
+            key_block = block_idx[:, None, :]
+            active_active = active_active & (key_block <= query_block)
+        else:
+            raise ValueError(
+                f"active_attention must be one of {ACTIVE_ATTENTION_MODES}, "
+                f"got {active_attention!r}"
+            )
         return (clean_q & clean_k & causal_among_clean) | (active_q & clean_k) | active_active
 
     def _backbone_forward(
@@ -381,15 +465,15 @@ class AdaptiveBlockFlow(Denoiser):
 
         `max_active_positions` (optional) narrows the active span to just the
         first `max_active_positions` not-yet-committed positions in canvas
-        order (used by `generate` to match training's per-block-isolated
-        regime: beyond-the-current-block positions aren't attended to by
-        anyone and effectively "don't exist yet" this round, same as a block
-        that hasn't started its own denoising trajectory). `rollout_for_grpo`
-        leaves this `None` (full remaining span) since the policy needs the
-        whole active set to choose a variable-size commit -- NOTE: this means
-        Stage 2 rollouts currently run the frozen Stage-1 generator in a
-        wider-active-span regime than Stage 1 is now trained under; revisit
-        together with any Stage 2 training resumption.
+        order. `generate` passes `self.commit_size` here only under the legacy
+        `flow_scope="next_block_only"`; under the spec-compliant default
+        `flow_scope="all_remaining"` it passes `None`, exactly like
+        `rollout_for_grpo` always has (the policy needs the whole active set
+        to choose a variable-size commit). Whichever active span is solved,
+        active-to-active attention within it still follows
+        `self.active_attention` (via `block_idx`, computed below) -- so
+        `all_remaining` + `isolated_blocks` correctly keeps blocks from
+        peeking at each other even though several are active simultaneously.
 
         Returns `(p_theta, active_mask, hidden_state, nfe)`, where `hidden_state`
         is the backbone's final pre-output-layer representation from the last
@@ -401,8 +485,17 @@ class AdaptiveBlockFlow(Denoiser):
             active_rank = torch.cumsum(active_mask.to(torch.long), dim=-1) - 1
             active_mask = active_mask & (active_rank < max_active_positions)
         clean_mask = committed_mask & attention_mask_valid
+        # Threaded through so an `all_remaining` solve (multiple simultaneously
+        # active blocks) stays consistent with training's `active_attention`
+        # contract; with `next_block_only` there is at most one active block,
+        # so block isolation is moot but harmless.
+        block_idx = self._active_block_idx(active_mask, self.commit_size)
         bool_mask = self._build_attention_mask(
-            clean_mask=clean_mask, active_mask=active_mask, position_idx=position_idx
+            clean_mask=clean_mask,
+            active_mask=active_mask,
+            position_idx=position_idx,
+            block_idx=block_idx,
+            active_attention=self.active_attention,
         )
         bool_mask = bool_mask & attention_mask_valid[:, None, :]
         float_mask = self._preprocess_attention_mask(
@@ -505,7 +598,9 @@ class AdaptiveBlockFlow(Denoiser):
                 canvas_length=canvas_length,
                 position_idx=position_idx,
                 num_flow_steps=num_flow_steps,
-                max_active_positions=self.commit_size,
+                max_active_positions=(
+                    self.commit_size if self.flow_scope == "next_block_only" else None
+                ),
             )
             total_nfe += nfe
 

@@ -10,3 +10,11 @@ config:
   # order) instead of every remaining target position.
   window_size: ${window_size}
   noise_config: null
+  # Pinned explicitly for exact reproducibility of prior launched results.
+  # `flow_scope`'s class default is "all_remaining" (spec-compliant); this
+  # run was historically launched (and its reported metrics obtained) under
+  # the legacy one-block-at-a-time generation cap.
+  flow_scope: next_block_only
+  # Matches this class's original/legacy training regime (per-block
+  # independent flow times, active-to-active attention isolated per block).
+  active_attention: isolated_blocks

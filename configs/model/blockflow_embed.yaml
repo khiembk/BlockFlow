@@ -24,3 +24,12 @@ config:
   decoder_p_mean: -1.5
   decoder_p_std: 0.8
   decoder_noise_scale: 2.0
+  # Pinned explicitly for exact reproducibility of prior launched results
+  # (see configs/model/blockflow.yaml for why these aren't left at the
+  # class's spec-compliant defaults).
+  flow_scope: next_block_only
+  active_attention: joint_bidirectional
+  # Legacy: this is the mode that produced the committed BLEU 1.29/chrF 25.35
+  # comparison (commit 5f73f69); "prefix_consistent" is an opt-in fix for the
+  # conditioning-leakage diagnostic in docs/blockflow_old_code_root_cause_audit.md.
+  context_mode: full_sequence_legacy

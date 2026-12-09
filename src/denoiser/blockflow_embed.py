@@ -38,9 +38,23 @@ class AdaptiveBlockFlowEmbedConfig(AdaptiveBlockFlowConfig):
         decoder_p_mean: float = -1.5,
         decoder_p_std: float = 0.8,
         decoder_noise_scale: float = 2.0,
+        # Overrides AdaptiveBlockFlowConfig's "isolated_blocks" default: this
+        # class's original/legacy regime never restricted active-to-active
+        # attention and used one shared flow time for the whole active span
+        # (i.e. it was always "joint_bidirectional", just implicitly so).
+        active_attention: str = "joint_bidirectional",
+        # Legacy (default): clean-position conditioning is built from one
+        # full-teacher-forced-sequence T5 encode, so committed positions'
+        # representation is contextualized by not-yet-revealed target tokens
+        # (see `AdaptiveBlockFlowEmbed` docstring). "prefix_consistent": clean-
+        # position conditioning is built from source+committed tokens only,
+        # matching generation exactly; the regression/decoder target stays the
+        # full-sequence encode (a harder, globally contextualized target, not
+        # a solved representation mismatch -- see spec Section 3).
+        context_mode: str = "full_sequence_legacy",
         **kwargs: Any,
     ):
-        super().__init__(**kwargs)
+        super().__init__(active_attention=active_attention, **kwargs)
         self.t5_model_name = t5_model_name
         self.t5_embed_dim = t5_embed_dim
         self.latent_mean = latent_mean
@@ -50,6 +64,12 @@ class AdaptiveBlockFlowEmbedConfig(AdaptiveBlockFlowConfig):
         self.decoder_p_mean = decoder_p_mean
         self.decoder_p_std = decoder_p_std
         self.decoder_noise_scale = decoder_noise_scale
+        if context_mode not in ("full_sequence_legacy", "prefix_consistent"):
+            raise ValueError(
+                "context_mode must be 'full_sequence_legacy' or "
+                f"'prefix_consistent', got {context_mode!r}"
+            )
+        self.context_mode = context_mode
 
 
 class AdaptiveBlockFlowEmbed(AdaptiveBlockFlow):
@@ -61,6 +81,18 @@ class AdaptiveBlockFlowEmbed(AdaptiveBlockFlow):
     ELF's own recipe. The revelation-round structure (predict all remaining
     positions jointly, commit `b` per round) and the 3-way attention contract
     are inherited from `AdaptiveBlockFlow` unmodified.
+
+    `context_mode="full_sequence_legacy"` (default): clean-position conditioning
+    and the regression/decoder target are the SAME full-teacher-forced-sequence
+    T5 encode, so committed positions' representation is contextualized by
+    not-yet-revealed target tokens (a real conditioning-distribution mismatch
+    vs. generation, which only ever encodes the known prefix -- see
+    docs/blockflow_old_code_root_cause_audit.md). `context_mode=
+    "prefix_consistent"` (opt-in): clean-position conditioning is re-encoded
+    with attention restricted to source+committed tokens only, matching
+    generation exactly; the regression/decoder target remains the full-sequence
+    encode (a harder, globally contextualized target, not a solved
+    representation mismatch -- spec Section 3 explicitly permits this).
     """
 
     config_class = AdaptiveBlockFlowEmbedConfig
@@ -72,12 +104,24 @@ class AdaptiveBlockFlowEmbed(AdaptiveBlockFlow):
         **kwargs: Any,
     ):
         super().__init__(config, tokenizer, **kwargs)
+        if self.active_attention != "joint_bidirectional":
+            # EmbeddingSpaceContinuousDIT's AdaLN conditioning only accepts a
+            # single per-batch-scalar t (see its `forward`, which has no
+            # per-position reshape branch like `ContinuousDIT` does) -- it
+            # cannot actually condition per-block/per-position flow times.
+            # Fail loud rather than silently mis-conditioning.
+            raise ValueError(
+                "AdaptiveBlockFlowEmbed only supports active_attention="
+                "'joint_bidirectional' (its backbone has no per-position time "
+                f"conditioning path); got {self.active_attention!r}."
+            )
         self.t5_embed_dim = config.t5_embed_dim
         self.noise_scale = config.noise_scale
         self.decoder_prob = config.decoder_prob
         self.decoder_p_mean = config.decoder_p_mean
         self.decoder_p_std = config.decoder_p_std
         self.decoder_noise_scale = config.decoder_noise_scale
+        self.context_mode = config.context_mode
         self.t5_encoder = T5ContextEncoder(
             pretrained_model_name=config.t5_model_name,
             latent_mean=config.latent_mean,
@@ -115,14 +159,32 @@ class AdaptiveBlockFlowEmbed(AdaptiveBlockFlow):
         _committed_mask, active_mask, clean_mask, position_idx = (
             self._sample_revelation_masks(input_ids, attention_mask, context_mask)
         )
+        block_idx = self._active_block_idx(active_mask, self.commit_size)
 
-        # One frozen-encoder pass over the whole teacher-forced sequence gets
-        # every position's contextualized embedding at once; used as the
-        # clean-context input at clean positions *and* the regression/decoder
-        # target at active positions (spec Stage 1 v3 plan, Key design #2).
-        context_latent = self.t5_encoder.encode(
+        # Regression/decoder target: one frozen-encoder pass over the whole
+        # teacher-forced sequence, giving every position's fully contextualized
+        # embedding (spec Stage 1 v3 plan, Key design #2). This is a harder,
+        # globally contextualized target (it "knows" the true future tokens),
+        # not a solved representation mismatch -- see spec Section 3. Only its
+        # ACTIVE-position rows are ever read (by `_compute_loss` and the
+        # decoder-branch input-corruption schedule below).
+        target_latents = self.t5_encoder.encode(
             input_ids.clamp(min=0), attention_mask.to(torch.long)
         )
+        if self.context_mode == "prefix_consistent":
+            # Clean-position conditioning: re-encode with attention restricted
+            # to source+committed tokens only (`clean_mask`), so committed
+            # positions' representation never depends on not-yet-revealed
+            # target tokens -- matching `_solve_flow_round`'s inference-time
+            # prefix-only encode exactly. Only its CLEAN-position rows are
+            # ever read (by the backbone, via `torch.where(active_mask, ...)`
+            # in `EmbeddingSpaceContinuousDIT.forward`); active-position rows
+            # of this tensor are never consumed and may be degenerate.
+            condition_latents = self.t5_encoder.encode(
+                input_ids.clamp(min=0), clean_mask.to(torch.long)
+            )
+        else:
+            condition_latents = target_latents
 
         is_decoder_step = bool(torch.rand((), device=device).item() < self.decoder_prob)
         if is_decoder_step:
@@ -135,26 +197,31 @@ class AdaptiveBlockFlowEmbed(AdaptiveBlockFlow):
                 * self.decoder_noise_scale
             )
             continuous_states = (
-                lambda_t[..., None] * context_latent + (1 - lambda_t[..., None]) * noise
+                lambda_t[..., None] * target_latents + (1 - lambda_t[..., None]) * noise
             )
             t_cond = lambda_t.mean(dim=-1)
         else:
             if t is None:
-                t = (
-                    torch.rand(batch_size, device=device) * (1 - 2 * self.sampling_eps)
-                    + self.sampling_eps
-                )
+                t = self._sample_active_flow_time(active_mask, block_idx)
             t = t.to(torch.float32)
             epsilon = (
                 torch.randn(batch_size, seq_len, self.t5_embed_dim, device=device)
                 * self.noise_scale
             )
-            t_broadcast = t[:, None, None]
-            continuous_states = (1 - t_broadcast) * epsilon + t_broadcast * context_latent
-            t_cond = t
+            t_broadcast = t[..., None] if t.dim() == 2 else t[:, None, None]
+            continuous_states = (
+                (1 - t_broadcast) * epsilon + t_broadcast * target_latents
+            )
+            t_cond = (
+                torch.where(active_mask, t, torch.ones_like(t)) if t.dim() == 2 else t
+            )
 
         bool_mask = self._build_attention_mask(
-            clean_mask=clean_mask, active_mask=active_mask, position_idx=position_idx
+            clean_mask=clean_mask,
+            active_mask=active_mask,
+            position_idx=position_idx,
+            block_idx=block_idx,
+            active_attention=self.active_attention,
         )
         bool_mask = bool_mask & attention_mask[:, None, :]
         float_mask = self._preprocess_attention_mask(
@@ -176,7 +243,8 @@ class AdaptiveBlockFlowEmbed(AdaptiveBlockFlow):
                 "position_ids": position_idx,
                 "t": t_cond,
                 "decoder_mode": is_decoder_step,
-                "context_latent": context_latent,
+                "context_latent": condition_latents,
+                "target_latents": target_latents,
             },
         )
 
@@ -220,8 +288,10 @@ class AdaptiveBlockFlowEmbed(AdaptiveBlockFlow):
             ).squeeze(-1)
             loss_per_token = -log_p_theta
         else:
-            target = denoiser_inputs.backbone_kwargs["context_latent"]
-            loss_per_token = F.mse_loss(model_output, target, reduction="none").mean(dim=-1)
+            target = denoiser_inputs.backbone_kwargs["target_latents"]
+            loss_per_token = F.mse_loss(
+                model_output, target, reduction="none"
+            ).mean(dim=-1)
         nlls = loss_per_token * active
         batch_nll = nlls.sum(dim=-1)
         token_nll = torch.where(
@@ -270,15 +340,21 @@ class AdaptiveBlockFlowEmbed(AdaptiveBlockFlow):
             active_mask = active_mask & (active_rank < max_active_positions)
         clean_mask = committed_mask & attention_mask_valid
         clean_len = int(clean_mask[0].sum().item())
+        block_idx = self._active_block_idx(active_mask, self.commit_size)
 
         context_latent = torch.zeros(1, canvas_length, self.t5_embed_dim, device=device)
         if clean_len > 0:
+            prefix_mask = attention_mask_valid[:, :clean_len].to(torch.long)
             context_latent[:, :clean_len] = self.t5_encoder.encode(
-                sequence[:, :clean_len], attention_mask_valid[:, :clean_len].to(torch.long)
+                sequence[:, :clean_len], prefix_mask
             )
 
         bool_mask = self._build_attention_mask(
-            clean_mask=clean_mask, active_mask=active_mask, position_idx=position_idx
+            clean_mask=clean_mask,
+            active_mask=active_mask,
+            position_idx=position_idx,
+            block_idx=block_idx,
+            active_attention=self.active_attention,
         )
         bool_mask = bool_mask & attention_mask_valid[:, None, :]
         float_mask = self._preprocess_attention_mask(
