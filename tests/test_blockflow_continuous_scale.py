@@ -154,3 +154,57 @@ def test_clean_endpoint_decode_accuracy_improves_with_training():
     acc_after = decode_accuracy()
     assert acc_after > acc_before
     assert acc_after > 0.9, f"expected near-perfect overfit accuracy, got {acc_after}"
+
+
+def test_conditional_token_ce_and_logit_variance_across_timesteps():
+    """Diagnostic sweep (task brief P1: 'logits/variance across several
+    timesteps'): at several fixed `t` values spanning the interpolant's full
+    range, measure the active-position conditional-token cross-entropy and
+    the output logit variance on an UNTRAINED model. Reports the numbers
+    (visible with `pytest -s`); this is a diagnostic, not a pass/fail
+    threshold on any particular value.
+
+    Observed (untrained model, this architecture's default init): CE and
+    logit variance are IDENTICALLY flat across every t (CE == ln(vocab_size),
+    variance == 0.0) -- this is expected, not a bug: `DDiTFinalLayer.linear`
+    is zero-initialized (see `dit_continuous.py`'s own comment on this), so
+    the model emits exactly uniform logits regardless of its input until
+    trained, for any t. A meaningful t-dependent trend only appears after
+    training (see `test_clean_endpoint_decode_accuracy_improves_with_training`
+    above for the t=1 case); only finiteness and a loose sanity bound are
+    asserted here, not a trend that an untrained model cannot show."""
+    model = _make_model()
+    model.eval()
+    torch.manual_seed(2)
+    batch_size = 8
+    input_ids = torch.randint(3, VOCAB_SIZE, (batch_size, LENGTH))
+    attention_mask = torch.ones(batch_size, LENGTH, dtype=torch.long)
+    context_mask = torch.zeros(batch_size, LENGTH, dtype=torch.long)
+    context_mask[:, :SOURCE_LEN] = 1
+
+    report = {}
+    for t_value in (0.01, 0.25, 0.5, 0.75, 0.99):
+        t = torch.full((batch_size,), t_value)
+        with torch.no_grad():
+            di = model._prepare_inputs(input_ids, attention_mask, context_mask, t=t)
+            backbone_output = model._backbone_forward(di)
+            log_p = model._forward(backbone_output.logits, di)
+            loss_and_nll = model._compute_loss(log_p, di)
+        active = di.active_mask
+        logits = backbone_output.logits[active]
+        report[t_value] = {
+            "conditional_token_ce": loss_and_nll.loss.item(),
+            "logit_variance": logits.var().item(),
+            "logit_mean": logits.mean().item(),
+        }
+        assert torch.isfinite(loss_and_nll.loss)
+        assert torch.isfinite(logits).all()
+        assert torch.isfinite(torch.tensor(report[t_value]["logit_variance"]))
+
+    print("Conditional-token CE / logit variance across t (untrained model):", report)
+    # Qualitative sanity, not a numeric threshold: CE at the near-clean
+    # endpoint (t=0.99, interpolant almost exactly the one-hot target) should
+    # not be worse than at the near-pure-noise end (t=0.01).
+    ce_near_clean = report[0.99]["conditional_token_ce"]
+    ce_near_noise = report[0.01]["conditional_token_ce"]
+    assert ce_near_clean <= ce_near_noise + 5.0

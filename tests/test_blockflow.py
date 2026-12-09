@@ -327,6 +327,59 @@ def test_no_cross_block_leakage_between_active_blocks():
     assert not torch.allclose(out_a[:, block1], out_b[:, block1], atol=1e-5)
 
 
+def test_old_saved_config_without_new_fields_loads_with_spec_compliant_defaults():
+    """A pre-P0 saved config (its config.json would have been serialized
+    without `flow_scope`/`active_attention` at all, since those keys didn't
+    exist yet) must still load -- `AdaptiveBlockFlowConfig`'s `**kwargs`-based
+    construction means omitting a key simply takes that key's default, not a
+    KeyError/crash -- and the defaults it lands on must be the new,
+    spec-compliant ones (`all_remaining`/`isolated_blocks`), not an implicit
+    legacy behavior reintroduced by omission."""
+    old_style_kwargs = dict(
+        commit_size=COMMIT_SIZE,
+        sampling_eps=1e-3,
+        length=LENGTH,
+        backbone_config={
+            "_target_": "src.backbone.dit_continuous.ContinuousDIT",
+            "length": LENGTH,
+            "causal_attention": False,
+            "adaln": True,
+            "hidden_size": 16,
+            "cond_dim": 16,
+            "n_heads": 2,
+            "num_layers": 2,
+            "dropout": 0.0,
+            "tie_word_embeddings": True,
+            "vocab_size": VOCAB_SIZE,
+            "block_size": COMMIT_SIZE,
+            "attn_backend": "sdpa",
+            "pretrained_model_name_or_path": None,
+        },
+        noise_config=None,
+        tokenization_config={
+            "vocab_size": VOCAB_SIZE,
+            "mask_token_id": None,
+            "pad_token_id": 0,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "pad_vocab_size_multiple": None,
+        },
+        attn_backend="sdpa",
+        # No `flow_scope` / `active_attention` keys at all -- simulates a
+        # config.json saved before those fields existed.
+    )
+    assert "flow_scope" not in old_style_kwargs
+    assert "active_attention" not in old_style_kwargs
+
+    config = AdaptiveBlockFlowConfig(**old_style_kwargs)
+    assert config.flow_scope == "all_remaining"
+    assert config.active_attention == "isolated_blocks"
+
+    model = AdaptiveBlockFlow(config, tokenizer=object())
+    assert model.flow_scope == "all_remaining"
+    assert model.active_attention == "isolated_blocks"
+
+
 def test_commit_immutability_during_generation():
     """Once committed, a position's id is never overwritten by a later round."""
     model = _make_model()
