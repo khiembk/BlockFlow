@@ -318,6 +318,34 @@ principle introduce nonzero floating-point drift); the observed `0.0` is
 reported as a real, stronger-than-required result for this specific CPU/sdpa/
 tiny-model configuration, not assumed a priori.
 
+## Before/after smoke comparison (task brief P1)
+
+Ran the identical tiny-batch loss/backward + short-generation smoke test
+(same model config, same seeds: `torch.manual_seed(0)` for model init,
+`torch.manual_seed(1)` for the training batch, `torch.manual_seed(3)` for the
+generation prompt) against both the pre-P0 baseline (`ab2f16c`, in a
+temporary `git worktree`, cleaned up afterward) and current HEAD:
+
+| | loss (tiny-batch CE) | generated sequence | num_rounds | NFE |
+|---|---|---|---|---|
+| Baseline (`ab2f16c`) | 2.995732307434082 | `[19, 19, 6, 7, 0, 0, 0, 0]` | 2 | 8 |
+| Current HEAD | 2.995732307434082 | `[19, 19, 6, 7, 0, 0, 0, 0]` | 2 | 8 |
+
+Bit-identical on both metrics. This is expected, not a null result: the
+training-time loss path never changed behavior for the default config
+(`active_attention="isolated_blocks"` reproduces the old hardcoded per-block
+isolation exactly), and the generated sequence is identical because this run
+independently exercises the same equivalence documented in Finding 8 above
+(here with the new default `flow_scope="all_remaining"` against the old
+hardcoded one-block-only behavior, rather than two values of an explicit
+flag) -- a second, real-code confirmation of that claim, not just the
+synthetic unit test. Both the "0" tokens and the identical values are
+explained by the model being completely untrained (zero-initialized output
+head -> exactly uniform logits -> `argmax` ties always resolve to index 0,
+which is `pad_token_id` in this tokenizer config); this is not evidence of
+generation quality, only that the generation path runs end-to-end
+reproducibly.
+
 ## Scope not addressed in this pass
 
 - Finding 6 (decoder-branch conditioning mismatch, T5 variant) — confirmed,
