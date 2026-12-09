@@ -128,3 +128,51 @@ class Perplexity(NLL):
          Perplexity
         """
         return torch.exp(self.mean_nll / self.weight)
+
+
+class Entropy(Metric):
+    """Mean per-token predictive entropy (nats) of the model's full categorical
+    output distribution, weighted the same way as NLL/BPD/Perplexity (by
+    `tokens_mask`). A cheap sanity diagnostic, not a loss term: an undertrained
+    or collapsed model saturates toward log(vocab_size) (uniform); a
+    confident/peaked model approaches 0."""
+
+    # Make torchmetrics call update only once
+    full_state_update = False
+
+    def __init__(
+        self,
+        name="entropy",
+        update_key="denoiser_output",
+        weight_key="tokens_mask",
+        dist_sync_on_step=False,
+    ):
+        super().__init__(dist_sync_on_step=dist_sync_on_step)
+        self.name = name
+        self.update_key = update_key
+        self.weight_key = weight_key
+        self.add_state("sum_entropy", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        self.add_state("weight", default=torch.tensor(0), dist_reduce_fx="sum")
+
+    def update(self, output: Mapping | Tensor, target: Tensor) -> None:
+        log_probs = output[self.update_key]  # (B, L, V) log-probabilities
+        weight = output.get(self.weight_key, None)
+        if not isinstance(log_probs, Tensor) or log_probs.numel() == 0:
+            return
+        per_token_entropy = -(log_probs.exp() * log_probs).sum(dim=-1)  # (B, L)
+
+        if weight is not None and not isinstance(weight, Tensor):
+            weight = torch.as_tensor(weight, dtype=self.dtype, device=self.device)
+        if weight is not None and weight.ndim >= 2:
+            weight = weight[:, -per_token_entropy.shape[1] :]
+        if weight is None:
+            weight = torch.ones_like(per_token_entropy)
+        weight = torch.broadcast_to(weight, per_token_entropy.shape)
+
+        self.sum_entropy += (per_token_entropy * weight).sum()
+        if self.weight.dtype != weight.dtype:
+            self.weight = self.weight.to(weight.dtype)
+        self.weight += weight.sum()
+
+    def compute(self) -> Tensor:
+        return self.sum_entropy / self.weight

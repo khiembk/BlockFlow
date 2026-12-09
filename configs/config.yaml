@@ -7,7 +7,7 @@ defaults:
   - dataset@train_dataset: ???
   - dataset@eval_dataset: ???
   - metrics: [loss, nll, bpd, perplexity]
-  - metrics@eval_metrics: [loss, nll, bpd, perplexity]
+  - metrics@eval_metrics: [loss, nll, bpd, perplexity, entropy]
   - model: mdlm
   - noise@model.config.noise_config: linear
   - model/backbone@model.config.backbone_config: ???
