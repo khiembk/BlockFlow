@@ -17,6 +17,7 @@ __pycache__/
 .DS_Store
 .idea/
 .vscode/
+.claude/settings.local.json
 
 # Runtime outputs and large generated artifacts
 outputs/
