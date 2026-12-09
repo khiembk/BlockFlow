@@ -4,9 +4,12 @@ Baseline HEAD at the start of this work: `ab2f16c20cf0b16adc4e7a74f841ef3ed83c5d
 ("Add per-block independent noise and vocab-aware time reparameterization").
 This document records the as-found state of each claim in the task brief's
 "verified code-review starting points" table, what was CONFIRMED vs.
-SUPERSEDED vs. still a HYPOTHESIS, and the fix actually landed in this pass
-(P0 scope only — see `docs/causal_ar_flow_design.md` for the P1 new-model
-work, which is a separate, not-yet-started track).
+SUPERSEDED vs. still a HYPOTHESIS, and the fix actually landed in this pass.
+Scope is the one-hot vocab-space `AdaptiveBlockFlow` VFM only; a later task
+revision explicitly ruled out a pretrained-causal-LM flow baseline and took
+the T5-embedding variant (`AdaptiveBlockFlowEmbed`) out of scope for this
+repository's minimal-fixes work (see "Scope not addressed in this pass"
+below) — no such work exists in this repo, planned or otherwise.
 
 All reproduction commands below assume:
 ```bash
@@ -274,12 +277,65 @@ correctly inverted before comparison — `alpha` is not literally
 `P(argmax==true)`, a point worth stating explicitly since it's easy to
 misread the formula as if it were).
 
+## Finding 8 — `isolated_blocks`: why `all_remaining` and `next_block_only` give equivalent next-block output
+
+**Classification: mathematical claim, now also verified empirically (exact match in the tested toy config).**
+
+A natural worry about widening the solved span (`flow_scope="all_remaining"`)
+is that it might change the *next-to-commit* block's own output relative to
+the old `next_block_only` behavior, since more positions are now technically
+"in the batch" for that round. Under `active_attention="isolated_blocks"`
+(this class's default), it does not, for two independent reasons:
+
+1. **Identical noise.** `_solve_flow_round` draws
+   `z = torch.randn(1, canvas_length, vocab_size, ...)` unconditionally over
+   the *full* canvas, regardless of `max_active_positions`/`flow_scope` — the
+   narrowing (if any) only happens to `active_mask` afterward. With a fixed
+   seed, the noise at any given position is therefore identical in both
+   scopes; `all_remaining` never consumes "extra" random draws before the
+   current block's own.
+2. **Identical attention.** `isolated_blocks` restricts active-to-active
+   attention to the SAME block only (`_build_attention_mask`'s `same_block`
+   term). The next-to-commit block's query rows therefore never attend to any
+   other active block's keys in either scope — only to themselves and the
+   (identical, in both scopes) clean/committed prefix. Nothing outside the
+   current block's own state can reach its output through the model's
+   computation graph.
+
+The only way the two scopes *could* differ is floating-point
+non-associativity from a wider batched attention row (more masked-out, but
+still present, key columns changing the softmax's summation order/width).
+
+**Empirical check** (`tests/test_blockflow_generate_all_active.py::test_isolated_blocks_next_block_output_close_under_both_flow_scopes`,
+tiny `ContinuousDIT`, `hidden_size=16`, CPU, `sdpa` backend, same seed before
+each call): measured `max abs diff` in `p_theta` at the next-to-commit block's
+positions between `all_remaining` and `next_block_only` was exactly `0.0` —
+not merely within a tolerance, bit-identical in this configuration. The test
+itself asserts `torch.allclose(..., atol=1e-5)` rather than exact equality,
+since the reasoning above only guarantees closeness, not bit-identity, in
+general (a different attention backend, batch size, or hardware could in
+principle introduce nonzero floating-point drift); the observed `0.0` is
+reported as a real, stronger-than-required result for this specific CPU/sdpa/
+tiny-model configuration, not assumed a priori.
+
 ## Scope not addressed in this pass
 
-- Finding 6 (decoder-branch conditioning mismatch) — confirmed, not fixed.
-- The new pretrained-causal-LM flow baseline (task brief Sections 4-5) is a
-  separate, not-yet-started track — see `docs/causal_ar_flow_design.md`.
-- Stage 2 (`rollout_for_grpo`, GRPO training) — untouched, as instructed.
+- Finding 6 (decoder-branch conditioning mismatch, T5 variant) — confirmed,
+  not fixed; T5-variant work is explicitly out of scope for this pass (the
+  user has directed that the T5-embedding variant not be touched here).
+- A pretrained-causal-LM flow baseline was explored as a possible future
+  direction in an earlier pass of this task, but the user has since
+  explicitly ruled it out of scope for this repository ("do not download or
+  initialize a Qwen/GPT or other 0.5B/0.6B pretrained causal LM"). No such
+  work exists in this repo, planned or otherwise; `docs/causal_ar_flow_design.md`
+  referenced in an earlier draft of this document was never created and
+  should not be looked for.
+- Stage 2 (`rollout_for_grpo`, GRPO training) — untouched, as instructed;
+  `rollout_for_grpo` already shares `_solve_flow_round` with `generate` and
+  always solves the full remaining span (`max_active_positions=None`,
+  unaffected by `flow_scope`), so Stage 1 and Stage 2 now receive the same
+  active-set semantics whenever Stage 1 is configured with
+  `flow_scope="all_remaining"`.
 - No GPU experiments were run this pass; both available GPUs were at 100%
   utilization (~66/81GB) running an unrelated job for the duration of this
   work. All tests above are CPU-only (the two T5-encoder-based test files
