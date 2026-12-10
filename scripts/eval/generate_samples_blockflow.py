@@ -125,6 +125,25 @@ def load_blockflow_checkpoint(
     return model, metadata
 
 
+def entropy_at_commit_positions(
+    p_theta: torch.Tensor, active_mask: torch.Tensor, commit_size: int
+) -> list[float]:
+    """Replicates `AdaptiveBlockFlow.generate`'s own commit-selection logic
+    (`active_positions = active_mask[0].nonzero(...); commit_positions =
+    active_positions[:commit_size]`, see src/denoiser/blockflow.py) to
+    compute the categorical entropy of `p_theta` (already softmax'd
+    probabilities, per `_solve_flow_round`) at exactly the positions that
+    get committed that round -- the real uncertainty the model had at the
+    moment it decided, as opposed to a later teacher-forced re-scoring."""
+    active_positions = active_mask[0].nonzero(as_tuple=True)[0]
+    commit_positions = active_positions[:commit_size]
+    if commit_positions.numel() == 0:
+        return []
+    probs = p_theta[0, commit_positions]
+    entropy = -(probs * torch.log(probs.clamp_min(1e-12))).sum(dim=-1)
+    return entropy.detach().cpu().tolist()
+
+
 def generate_samples(
     model: AdaptiveBlockFlow,
     tokenizer,
@@ -135,40 +154,87 @@ def generate_samples(
     device: torch.device,
     skip_special_tokens: bool = True,
     log_every: int = 10,
-) -> tuple[list[str], float]:
+    checkpoint_every: int = 20,
+    partial_output_path: str | None = None,
+    capture_entropy_at_commit: bool = False,
+) -> tuple[list[str], float, list[float]]:
     """Unconditional generation: seeds every sample from a single BOS token,
     matching this repo's own established convention in
     `scripts/eval/uncond_gen_ppl.py` (`input_ids =
     torch.tensor([model.tokenizer.bos_token_id])[None, :]`). Uses
     `model.bos_token_id` (from the denoiser config, 102 for this LM1B run --
     bert-base-uncased's own `tokenizer.bos_token_id` is unset since BERT has
-    no native BOS concept) rather than the raw tokenizer attribute."""
+    no native BOS concept) rather than the raw tokenizer attribute.
+
+    Writes partial progress to `partial_output_path` every `checkpoint_every`
+    samples (if given) so a crash/kill partway through a long run (observed
+    once in practice -- cause undetermined, possibly transient GPU
+    contention with another process) still leaves an honestly-labeled
+    partial result on disk instead of losing all generated samples.
+
+    If `capture_entropy_at_commit`, wraps `model._solve_flow_round` (same
+    technique already used by `tests/test_blockflow_generate_all_active.py`'s
+    `_generate_with_active_counts` helper -- not a change to
+    `src/denoiser/blockflow.py` itself) to record the categorical entropy of
+    each round's final `p_theta` at exactly the positions `generate` commits
+    that round. Returns a flat list of per-committed-position entropy values
+    across every sample (NOT teacher-forced entropy -- see
+    `entropy_at_commit_positions`)."""
     samples = []
+    all_entropies: list[float] = []
     start = time.time()
     bos_id = model.bos_token_id
     assert bos_id is not None, "model.bos_token_id is not set -- cannot seed generation"
-    for i in range(num_samples):
-        torch.manual_seed(base_seed + i)
-        inputs = torch.tensor([[bos_id]], dtype=torch.long, device=device)
-        sequence = model.generate(
-            inputs=inputs,
-            max_new_tokens=max_new_tokens,
-            num_flow_steps=num_flow_steps,
-            do_sample=True,
+
+    original_solve_flow_round = model._solve_flow_round
+
+    def _wrapped_solve_flow_round(*args, **kwargs):
+        p_theta, active_mask, hidden_state, nfe = original_solve_flow_round(
+            *args, **kwargs
         )
-        text = tokenizer.decode(
-            sequence[0].tolist(), skip_special_tokens=skip_special_tokens
-        )
-        if text.strip():
-            samples.append(text)
-        if (i + 1) % log_every == 0 or i == num_samples - 1:
-            elapsed = time.time() - start
-            print(
-                f"[{i + 1}/{num_samples}] generated, "
-                f"{elapsed:.1f}s elapsed, {elapsed / (i + 1):.2f}s/sample"
+        if capture_entropy_at_commit:
+            all_entropies.extend(
+                entropy_at_commit_positions(p_theta, active_mask, model.commit_size)
             )
+        return p_theta, active_mask, hidden_state, nfe
+
+    if capture_entropy_at_commit:
+        model._solve_flow_round = _wrapped_solve_flow_round
+
+    try:
+        for i in range(num_samples):
+            torch.manual_seed(base_seed + i)
+            inputs = torch.tensor([[bos_id]], dtype=torch.long, device=device)
+            sequence = model.generate(
+                inputs=inputs,
+                max_new_tokens=max_new_tokens,
+                num_flow_steps=num_flow_steps,
+                do_sample=True,
+            )
+            text = tokenizer.decode(
+                sequence[0].tolist(), skip_special_tokens=skip_special_tokens
+            )
+            if text.strip():
+                samples.append(text)
+            if (
+                partial_output_path is not None
+                and (i + 1) % checkpoint_every == 0
+            ):
+                Path(partial_output_path).write_text(
+                    json.dumps({"samples": samples, "num_attempted": i + 1}, indent=2)
+                    + "\n"
+                )
+            if (i + 1) % log_every == 0 or i == num_samples - 1:
+                elapsed = time.time() - start
+                print(
+                    f"[{i + 1}/{num_samples}] generated, "
+                    f"{elapsed:.1f}s elapsed, {elapsed / (i + 1):.2f}s/sample"
+                )
+    finally:
+        model._solve_flow_round = original_solve_flow_round
+
     total_elapsed = time.time() - start
-    return samples, total_elapsed
+    return samples, total_elapsed, all_entropies
 
 
 def main():
@@ -187,6 +253,16 @@ def main():
         "--skip-special-tokens",
         action=argparse.BooleanOptionalAction,
         default=True,
+    )
+    parser.add_argument(
+        "--capture-entropy-at-commit",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Record categorical entropy of p_theta at exactly the positions "
+            "committed each round (real uncertainty at decision time), not "
+            "teacher-forced entropy. Written to <output>.entropy.json."
+        ),
     )
     args = parser.parse_args()
 
@@ -208,7 +284,8 @@ def main():
         f"unexpected={metadata['unexpected_keys']}"
     )
 
-    samples, elapsed = generate_samples(
+    partial_output_path = str(Path(args.output_path).with_suffix(".partial.json"))
+    samples, elapsed, entropies = generate_samples(
         model=model,
         tokenizer=tokenizer,
         num_samples=args.num_samples,
@@ -217,6 +294,8 @@ def main():
         base_seed=args.base_seed,
         device=device,
         skip_special_tokens=args.skip_special_tokens,
+        partial_output_path=partial_output_path,
+        capture_entropy_at_commit=args.capture_entropy_at_commit,
     )
     metadata["num_samples_generated"] = len(samples)
     metadata["generation_wall_clock_seconds"] = elapsed
@@ -229,6 +308,18 @@ def main():
     metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
     print(f"Wrote {len(samples)} samples to {output_path}")
     print(f"Wrote metadata to {metadata_path}")
+
+    if args.capture_entropy_at_commit:
+        entropy_path = output_path.with_suffix(".entropy.json")
+        mean_entropy = (sum(entropies) / len(entropies)) if entropies else None
+        entropy_payload = {
+            "num_committed_positions": len(entropies),
+            "mean_entropy_at_commit_nats": mean_entropy,
+            "entropies": entropies,
+        }
+        entropy_path.write_text(json.dumps(entropy_payload, indent=2) + "\n")
+        print(f"Wrote entropy-at-commit ({mean_entropy}) to {entropy_path}")
+
     print(json.dumps(metadata, indent=2))
 
 

@@ -6,9 +6,12 @@ LM1B-scale checkpoint (slow, environment-specific) -- builds a tiny
 synthetic composer-style checkpoint through it.
 """
 
+import math
+
 import torch
 
 from scripts.eval.generate_samples_blockflow import (
+    entropy_at_commit_positions,
     load_composer_checkpoint_into_model,
     strip_composer_model_prefix,
 )
@@ -121,3 +124,31 @@ def test_mismatched_checkpoint_reports_nonempty_missing_or_unexpected_keys(tmp_p
     )
     assert len(missing) > 0
     assert "backbone.totally_unexpected_param" in unexpected
+
+
+def test_entropy_at_commit_positions_replicates_generates_own_selection():
+    """`entropy_at_commit_positions` must select exactly the same positions
+    `AdaptiveBlockFlow.generate` itself commits (`active_positions[:commit_size]`,
+    canvas order) -- not teacher-forced entropy, not every active position."""
+    vocab_size = 4
+    active_mask = torch.tensor([[False, True, True, True, True, False]])
+    commit_size = 2
+    uniform = torch.full((vocab_size,), 1.0 / vocab_size)
+    one_hot = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    p_theta = torch.stack(
+        [one_hot, uniform, uniform, one_hot, one_hot, uniform]
+    ).unsqueeze(0)
+
+    entropies = entropy_at_commit_positions(p_theta, active_mask, commit_size)
+
+    # active positions in canvas order: [1, 2, 3, 4]; commit_size=2 -> [1, 2]
+    # (both uniform) -- NOT positions 3/4 (one_hot, would give ~0 entropy).
+    assert len(entropies) == 2
+    for e in entropies:
+        assert math.isclose(e, math.log(vocab_size), abs_tol=1e-5)
+
+
+def test_entropy_at_commit_positions_empty_when_no_active():
+    p_theta = torch.rand(1, 3, 5).softmax(dim=-1)
+    active_mask = torch.zeros(1, 3, dtype=torch.bool)
+    assert entropy_at_commit_positions(p_theta, active_mask, commit_size=2) == []
