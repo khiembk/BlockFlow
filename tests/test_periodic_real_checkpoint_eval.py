@@ -5,7 +5,9 @@ pure trigger/manifest logic -- no GPU, no real model, no subprocess calls.
 from scripts.eval.periodic_real_checkpoint_eval import (
     extract_batch_number,
     find_latest_checkpoint,
+    load_manifest,
     pending_eval_targets,
+    save_manifest,
 )
 
 
@@ -74,3 +76,17 @@ def test_pending_eval_targets_ascending_order_for_catchup():
     )
     assert targets == sorted(targets)
     assert targets == [12000, 24000, 36000, 48000, 60000]
+
+
+def test_save_manifest_creates_missing_parent_directory(tmp_path):
+    """Regression test: a real run crashed with FileNotFoundError because
+    `save_manifest` wrote directly to `manifest_path.with_suffix('.tmp')`
+    without first ensuring `manifest_path.parent` exists (observed when
+    `--manifest-path` pointed into a not-yet-created subdirectory)."""
+    manifest_path = tmp_path / "not_yet_created" / "manifest.json"
+    manifest = {"eval_type": "real_checkpoint_eval", "results": [{"batch": 12000}]}
+
+    save_manifest(manifest_path, manifest)
+
+    assert manifest_path.exists()
+    assert load_manifest(manifest_path) == manifest

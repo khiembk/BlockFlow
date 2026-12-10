@@ -101,6 +101,7 @@ def load_manifest(manifest_path: Path) -> dict:
 
 
 def save_manifest(manifest_path: Path, manifest: dict) -> None:
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = manifest_path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(manifest, indent=2) + "\n")
     tmp_path.replace(manifest_path)
