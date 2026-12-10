@@ -8,6 +8,7 @@ hydra-core==1.3.2
 ipdb==0.13.13
 lm-eval==0.4.9
 magic-wormhole==0.24.0
+mauve-text==0.4.0
 mosaicml==0.32.1
 pre-commit==4.2.0
 pytest==9.0.2
