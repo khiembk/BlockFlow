@@ -1,0 +1,236 @@
+#!/usr/bin/env python
+"""Generates unconditional samples from a trained `AdaptiveBlockFlow` (one-hot
+vocab-space Stage-1 VFM) composer checkpoint, for MAUVE evaluation.
+
+Deliberately does NOT use `scripts/eval/model_loading.py::load_eval_model`:
+that loader's legacy-denoiser fallback (`_load_legacy_denoiser`) only
+dispatches on `"mdlm"`/`"ar-"`/`"setdlm"` substrings in the checkpoint path,
+falling back to `BD3LM` (a structurally different backbone/denoiser) for
+anything else -- including "blockflow". Calling it here would silently
+reconstruct the wrong model. `load_blockflow_checkpoint` below is a small,
+dedicated loader instead, built from the exact training config (see
+`bash_scripts/run_train_blockflow_lm1b.sh`) and verified by
+`tests/test_generate_samples_blockflow.py` to load with zero missing/
+unexpected state-dict keys.
+"""
+import argparse
+import json
+import time
+from pathlib import Path
+
+import torch
+from transformers import AutoTokenizer
+
+from src.denoiser.blockflow import AdaptiveBlockFlow, AdaptiveBlockFlowConfig
+
+LM1B_BACKBONE_CONFIG = {
+    "_target_": "src.backbone.dit_continuous.ContinuousDIT",
+    "length": 128,
+    "causal_attention": False,
+    "adaln": True,
+    "hidden_size": 512,
+    "cond_dim": 128,
+    "n_heads": 8,
+    "num_layers": 24,
+    "dropout": 0.0,
+    "tie_word_embeddings": True,
+    "vocab_size": 30522,
+    "block_size": 16,
+    "attn_backend": "sdpa",
+    "pretrained_model_name_or_path": None,
+    "pretrained_embedding_model": None,
+    "freeze_pretrained_embeddings": True,
+}
+LM1B_TOKENIZATION_CONFIG = {
+    "vocab_size": 30522,
+    "mask_token_id": 103,
+    "pad_token_id": 0,
+    "bos_token_id": 102,
+    "eos_token_id": 102,
+    "pad_vocab_size_multiple": 1,
+}
+
+
+def build_lm1b_blockflow_model(
+    tokenizer, commit_size: int = 16, flow_scope: str = "all_remaining"
+) -> AdaptiveBlockFlow:
+    config = AdaptiveBlockFlowConfig(
+        commit_size=commit_size,
+        sampling_eps=1e-3,
+        length=128,
+        backbone_config=dict(LM1B_BACKBONE_CONFIG),
+        noise_config=None,
+        tokenization_config=dict(LM1B_TOKENIZATION_CONFIG),
+        attn_backend="sdpa",
+        flow_scope=flow_scope,
+        active_attention="isolated_blocks",
+    )
+    return AdaptiveBlockFlow(config, tokenizer=tokenizer)
+
+
+def strip_composer_model_prefix(raw_state_dict: dict) -> dict:
+    """Composer's `HuggingFaceModel` wrapper saves the denoiser's state dict
+    with every key prefixed `"model."` (e.g. `"model.backbone.vocab_embed..."`
+    -> strip to `"backbone.vocab_embed..."`). Factored out so it can be unit
+    tested independent of the (slow-to-construct) real LM1B-scale model."""
+    return {
+        k[len("model.") :]: v
+        for k, v in raw_state_dict.items()
+        if k.startswith("model.")
+    }
+
+
+def load_composer_checkpoint_into_model(
+    model: AdaptiveBlockFlow, checkpoint_path: str
+) -> tuple[AdaptiveBlockFlow, list, list]:
+    """Loads a composer-native checkpoint's state dict into an already
+    constructed `model` in place. Returns `(model, missing_keys,
+    unexpected_keys)` -- callers should assert both are empty before trusting
+    the loaded model."""
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    stripped_sd = strip_composer_model_prefix(ckpt["state"]["model"])
+    missing, unexpected = model.load_state_dict(stripped_sd, strict=False)
+    return model, list(missing), list(unexpected), ckpt
+
+
+def load_blockflow_checkpoint(
+    checkpoint_path: str, tokenizer, device: torch.device
+) -> tuple[AdaptiveBlockFlow, dict]:
+    """Loads a composer-native `AdaptiveBlockFlow` checkpoint (`ckpt["state"]
+    ["model"]`, keys prefixed `"model."`). Returns the model (in eval mode,
+    on `device`) and a small metadata dict (batch number if recoverable,
+    checkpoint path, file mtime) for honest result reporting."""
+    model = build_lm1b_blockflow_model(tokenizer)
+    model, missing, unexpected, ckpt = load_composer_checkpoint_into_model(
+        model, checkpoint_path
+    )
+    model.eval()
+    model = model.to(device)
+
+    timestamp = ckpt["state"].get("timestamp", {})
+    batch = None
+    if hasattr(timestamp, "batch"):
+        batch = (
+            int(timestamp.batch.value)
+            if hasattr(timestamp.batch, "value")
+            else int(timestamp.batch)
+        )
+    metadata = {
+        "checkpoint_path": str(checkpoint_path),
+        "checkpoint_mtime": Path(checkpoint_path).stat().st_mtime,
+        "batch": batch,
+        "missing_keys": list(missing),
+        "unexpected_keys": list(unexpected),
+    }
+    return model, metadata
+
+
+def generate_samples(
+    model: AdaptiveBlockFlow,
+    tokenizer,
+    num_samples: int,
+    max_new_tokens: int,
+    num_flow_steps: int,
+    base_seed: int,
+    device: torch.device,
+    skip_special_tokens: bool = True,
+    log_every: int = 10,
+) -> tuple[list[str], float]:
+    """Unconditional generation: seeds every sample from a single BOS token,
+    matching this repo's own established convention in
+    `scripts/eval/uncond_gen_ppl.py` (`input_ids =
+    torch.tensor([model.tokenizer.bos_token_id])[None, :]`). Uses
+    `model.bos_token_id` (from the denoiser config, 102 for this LM1B run --
+    bert-base-uncased's own `tokenizer.bos_token_id` is unset since BERT has
+    no native BOS concept) rather than the raw tokenizer attribute."""
+    samples = []
+    start = time.time()
+    bos_id = model.bos_token_id
+    assert bos_id is not None, "model.bos_token_id is not set -- cannot seed generation"
+    for i in range(num_samples):
+        torch.manual_seed(base_seed + i)
+        inputs = torch.tensor([[bos_id]], dtype=torch.long, device=device)
+        sequence = model.generate(
+            inputs=inputs,
+            max_new_tokens=max_new_tokens,
+            num_flow_steps=num_flow_steps,
+            do_sample=True,
+        )
+        text = tokenizer.decode(
+            sequence[0].tolist(), skip_special_tokens=skip_special_tokens
+        )
+        if text.strip():
+            samples.append(text)
+        if (i + 1) % log_every == 0 or i == num_samples - 1:
+            elapsed = time.time() - start
+            print(
+                f"[{i + 1}/{num_samples}] generated, "
+                f"{elapsed:.1f}s elapsed, {elapsed / (i + 1):.2f}s/sample"
+            )
+    total_elapsed = time.time() - start
+    return samples, total_elapsed
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--checkpoint-path", required=True)
+    parser.add_argument("--output-path", required=True)
+    parser.add_argument("--num-samples", type=int, required=True)
+    parser.add_argument("--max-new-tokens", type=int, default=127)
+    parser.add_argument("--num-flow-steps", type=int, default=16)
+    parser.add_argument("--commit-size", type=int, default=16)
+    parser.add_argument("--flow-scope", default="all_remaining")
+    parser.add_argument("--base-seed", type=int, default=1234)
+    parser.add_argument("--tokenizer", default="bert-base-uncased")
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument(
+        "--skip-special-tokens",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    args = parser.parse_args()
+
+    device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
+
+    model, metadata = load_blockflow_checkpoint(args.checkpoint_path, tokenizer, device)
+    model.flow_scope = args.flow_scope
+    metadata["flow_scope"] = args.flow_scope
+    metadata["commit_size"] = args.commit_size
+    metadata["num_flow_steps"] = args.num_flow_steps
+    metadata["max_new_tokens"] = args.max_new_tokens
+    metadata["base_seed"] = args.base_seed
+    metadata["num_samples_requested"] = args.num_samples
+    print("Checkpoint metadata:", json.dumps(metadata, indent=2))
+    assert not metadata["missing_keys"] and not metadata["unexpected_keys"], (
+        "Checkpoint did not load cleanly -- aborting rather than evaluating a "
+        f"wrongly-loaded model. missing={metadata['missing_keys']} "
+        f"unexpected={metadata['unexpected_keys']}"
+    )
+
+    samples, elapsed = generate_samples(
+        model=model,
+        tokenizer=tokenizer,
+        num_samples=args.num_samples,
+        max_new_tokens=args.max_new_tokens,
+        num_flow_steps=args.num_flow_steps,
+        base_seed=args.base_seed,
+        device=device,
+        skip_special_tokens=args.skip_special_tokens,
+    )
+    metadata["num_samples_generated"] = len(samples)
+    metadata["generation_wall_clock_seconds"] = elapsed
+    metadata["seconds_per_sample"] = elapsed / max(1, args.num_samples)
+
+    output_path = Path(args.output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps({"samples": samples}, indent=2) + "\n")
+    metadata_path = output_path.with_suffix(".metadata.json")
+    metadata_path.write_text(json.dumps(metadata, indent=2) + "\n")
+    print(f"Wrote {len(samples)} samples to {output_path}")
+    print(f"Wrote metadata to {metadata_path}")
+    print(json.dumps(metadata, indent=2))
+
+
+if __name__ == "__main__":
+    main()

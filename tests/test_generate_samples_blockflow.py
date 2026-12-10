@@ -1,0 +1,123 @@
+"""Correctness checks for `scripts/eval/generate_samples_blockflow.py`'s
+checkpoint-loading helpers, used by the MAUVE evaluation pipeline
+(docs/blockflow_mauve_eval.md). Deliberately does NOT depend on a real
+LM1B-scale checkpoint (slow, environment-specific) -- builds a tiny
+`AdaptiveBlockFlow` with the same structural conventions and round-trips a
+synthetic composer-style checkpoint through it.
+"""
+
+import torch
+
+from scripts.eval.generate_samples_blockflow import (
+    load_composer_checkpoint_into_model,
+    strip_composer_model_prefix,
+)
+from src.denoiser.blockflow import AdaptiveBlockFlow, AdaptiveBlockFlowConfig
+
+VOCAB_SIZE = 20
+LENGTH = 16
+COMMIT_SIZE = 4
+
+
+def _make_tiny_model(seed: int = 0) -> AdaptiveBlockFlow:
+    torch.manual_seed(seed)
+    backbone_config = {
+        "_target_": "src.backbone.dit_continuous.ContinuousDIT",
+        "length": LENGTH,
+        "causal_attention": False,
+        "adaln": True,
+        "hidden_size": 16,
+        "cond_dim": 16,
+        "n_heads": 2,
+        "num_layers": 2,
+        "dropout": 0.0,
+        "tie_word_embeddings": True,
+        "vocab_size": VOCAB_SIZE,
+        "block_size": COMMIT_SIZE,
+        "attn_backend": "sdpa",
+        "pretrained_model_name_or_path": None,
+    }
+    tokenization_config = {
+        "vocab_size": VOCAB_SIZE,
+        "mask_token_id": None,
+        "pad_token_id": 0,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+        "pad_vocab_size_multiple": None,
+    }
+    config = AdaptiveBlockFlowConfig(
+        commit_size=COMMIT_SIZE,
+        sampling_eps=1e-3,
+        length=LENGTH,
+        backbone_config=backbone_config,
+        noise_config=None,
+        tokenization_config=tokenization_config,
+        attn_backend="sdpa",
+    )
+    return AdaptiveBlockFlow(config, tokenizer=object())
+
+
+def test_strip_composer_model_prefix():
+    raw = {
+        "model.backbone.vocab_embed.embedding": torch.zeros(1),
+        "model.backbone.sigma_map.mlp.0.weight": torch.zeros(1),
+        "not_prefixed.should_be_dropped": torch.zeros(1),
+    }
+    stripped = strip_composer_model_prefix(raw)
+    assert set(stripped.keys()) == {
+        "backbone.vocab_embed.embedding",
+        "backbone.sigma_map.mlp.0.weight",
+    }
+
+
+def test_composer_checkpoint_round_trip_loads_with_no_missing_or_unexpected_keys(
+    tmp_path,
+):
+    source_model = _make_tiny_model(seed=0)
+    composer_style_state_dict = {
+        f"model.{k}": v for k, v in source_model.state_dict().items()
+    }
+    fake_ckpt = {"state": {"model": composer_style_state_dict}}
+    ckpt_path = tmp_path / "fake-rank0.pt"
+    torch.save(fake_ckpt, ckpt_path)
+
+    target_model = _make_tiny_model(seed=999)  # different init -- must get overwritten
+    target_model, missing, unexpected, ckpt = load_composer_checkpoint_into_model(
+        target_model, str(ckpt_path)
+    )
+
+    assert missing == []
+    assert unexpected == []
+    for (name_a, p_a), (name_b, p_b) in zip(
+        source_model.named_parameters(), target_model.named_parameters()
+    ):
+        assert name_a == name_b
+        assert torch.equal(p_a, p_b), f"{name_a} did not round-trip correctly"
+
+
+def test_mismatched_checkpoint_reports_nonempty_missing_or_unexpected_keys(tmp_path):
+    """A checkpoint built from a DIFFERENT architecture (extra/missing layer)
+    must surface non-empty `missing`/`unexpected` key lists rather than
+    silently loading a wrong/partial state -- this is exactly the failure
+    mode `generate_samples_blockflow.py`'s `assert not missing_keys and not
+    unexpected_keys` is meant to catch before ever reporting a generation
+    result."""
+    source_model = _make_tiny_model(seed=0)
+    composer_style_state_dict = {
+        f"model.{k}": v
+        for k, v in source_model.state_dict().items()
+        if "blocks.0" not in k  # drop an entire layer's worth of keys
+    }
+    composer_style_state_dict["model.backbone.totally_unexpected_param"] = (
+        torch.zeros(1)
+    )
+    fake_ckpt = {"state": {"model": composer_style_state_dict}}
+    ckpt_path = tmp_path / "mismatched-rank0.pt"
+    torch.save(fake_ckpt, ckpt_path)
+
+    target_model = _make_tiny_model(seed=1)
+    _, missing, unexpected, _ = load_composer_checkpoint_into_model(
+        target_model, str(ckpt_path)
+    )
+    assert len(missing) > 0
+    assert "backbone.totally_unexpected_param" in unexpected
