@@ -20,6 +20,8 @@ from src.backbone.dit import DIT
 
 log = logging.getLogger(__name__)
 
+CONTINUOUS_EMBEDDING_TYPES = ("mlp", "shared_linear")
+
 
 class ContinuousEmbedding(nn.Module):
     """Projects continuous vocabulary-space vectors (Gaussian/simplex) to model width.
@@ -54,8 +56,10 @@ class ContinuousDIT(DIT):
     At each position, the embedded representation is either:
       - ``self.vocab_embed(input_ids)`` (standard integer lookup) if the position
         is clean (source or already-committed), or
-      - ``self.continuous_embed(continuous_states)`` if the position is active
-        (uncommitted, holding a Gaussian-to-categorical flow state).
+      - ``self._embed_continuous(continuous_states)`` if the position is active
+        (uncommitted, holding a Gaussian-to-categorical flow state) --
+        `continuous_embedding_type="mlp"` (default) or `"shared_linear"`,
+        see `_embed_continuous`.
 
     Time conditioning (``t``) is applied via the existing AdaLN-Zero mechanism
     inherited from ``DIT``/``DDiTBlock``, either globally (``t`` shape ``(B,)``,
@@ -72,14 +76,25 @@ class ContinuousDIT(DIT):
         *args: Any,
         pretrained_embedding_model: Optional[str] = None,
         freeze_pretrained_embeddings: bool = True,
+        continuous_embedding_type: str = "mlp",
         **kwargs: Any,
     ):
         super().__init__(*args, **kwargs)
         if not self.adaLN:
             raise ValueError("ContinuousDIT requires adaln=true for time conditioning.")
-        self.continuous_embed = ContinuousEmbedding(
-            dim=self.vocab_embed.embedding.shape[1], vocab_dim=self.vocab_size
-        )
+        if continuous_embedding_type not in CONTINUOUS_EMBEDDING_TYPES:
+            raise ValueError(
+                f"continuous_embedding_type must be one of "
+                f"{CONTINUOUS_EMBEDDING_TYPES}, got {continuous_embedding_type!r}"
+            )
+        self.continuous_embedding_type = continuous_embedding_type
+        if continuous_embedding_type == "mlp":
+            self.continuous_embed = ContinuousEmbedding(
+                dim=self.vocab_embed.embedding.shape[1], vocab_dim=self.vocab_size
+            )
+        # else "shared_linear": no module/parameter constructed here at all --
+        # `_embed_continuous` below reuses `self.vocab_embed.embedding`
+        # directly, so there is nothing to register.
         if pretrained_embedding_model is not None:
             self._init_pretrained_token_embeddings(
                 pretrained_embedding_model, freeze=freeze_pretrained_embeddings
@@ -158,6 +173,23 @@ class ContinuousDIT(DIT):
             self.output_layer.linear.weight.requires_grad_(False)
             self.output_layer.linear.bias.requires_grad_(False)
 
+    def _embed_continuous(self, continuous_states: torch.FloatTensor) -> torch.Tensor:
+        """Projects the active-position continuous vocab-space state to model
+        width. `"mlp"` (default) delegates to the untied `ContinuousEmbedding`
+        module, unchanged. `"shared_linear"` (FLM-style) reuses
+        `self.vocab_embed.embedding` (the SAME `nn.Parameter` as the discrete
+        lookup, not a copy) via a plain matmul -- no `.detach()`, no second
+        `nn.Parameter`, so there is exactly one optimizer slot for this
+        matrix regardless of mode. No manual dtype/autocast handling is
+        needed: `@`/`torch.matmul` is one of autocast's own registered
+        lower-precision-cast ops (the same category `nn.Linear`/`F.linear`
+        falls into), so this behaves identically to every other linear op in
+        this backbone under `amp_bf16` -- both operands cast automatically
+        inside an autocast context, and run in plain fp32 outside one."""
+        if self.continuous_embedding_type == "mlp":
+            return self.continuous_embed(continuous_states)
+        return continuous_states @ self.vocab_embed.embedding
+
     def forward(
         self,
         input_ids: torch.LongTensor,
@@ -172,7 +204,7 @@ class ContinuousDIT(DIT):
         del kwargs  # No KV-cache / legacy-signature kwargs are supported here.
 
         clean_embed = self.vocab_embed(input_ids)
-        active_embed = self.continuous_embed(continuous_states)
+        active_embed = self._embed_continuous(continuous_states)
         x = torch.where(active_mask[..., None], active_embed, clean_embed)
 
         if t is None:

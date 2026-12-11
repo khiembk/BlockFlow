@@ -17,3 +17,7 @@ pretrained_model_name_or_path: ${pretrained_model_name_or_path}
 # hidden_size must exactly match that model's embedding dim (512 for t5-small).
 pretrained_embedding_model: null
 freeze_pretrained_embeddings: true
+# "mlp" (default, reproduces all existing checkpoints exactly) or
+# "shared_linear" (FLM-style: reuses vocab_embed.embedding directly for the
+# continuous-state projection instead of a separate 2-layer MLP).
+continuous_embedding_type: mlp
