@@ -57,6 +57,24 @@ def extract_batch_number(filename: str) -> int | None:
     return int(match.group(1))
 
 
+def find_checkpoint_for_batch(checkpoint_dir: Path, batch: int) -> Path | None:
+    """Returns the `ep{E}-ba{batch}-rank0.pt` file for the given `batch`,
+    regardless of which epoch number `E` it was saved under. Checkpoint
+    filenames embed the epoch they were saved in (`ep0-ba24000-rank0.pt`,
+    `ep1-ba96000-rank0.pt`, ...), which increments whenever training crosses
+    an epoch boundary -- a literal `ep0-ba{batch}-rank0.pt` path only matches
+    checkpoints saved before the first epoch rollover and silently (and
+    incorrectly) reports every later batch as "missing"."""
+    if not checkpoint_dir.exists():
+        return None
+    for entry in checkpoint_dir.iterdir():
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        if extract_batch_number(entry.name) == batch:
+            return entry
+    return None
+
+
 def find_latest_checkpoint(checkpoint_dir: Path) -> tuple[Path, int] | None:
     """Returns `(path, batch_number)` for the highest-batch-number
     `ep{E}-ba{N}-rank0.pt` file currently present, or `None` if none exist
@@ -277,8 +295,8 @@ def main():
                 latest_batch, args.eval_every, args.max_duration, done_batches
             )
             for batch in targets:
-                checkpoint_path = checkpoint_dir / f"ep0-ba{batch}-rank0.pt"
-                if not checkpoint_path.exists():
+                checkpoint_path = find_checkpoint_for_batch(checkpoint_dir, batch)
+                if checkpoint_path is None:
                     print(
                         f"ba{batch} target but file missing (already evicted?) -- skip"
                     )
