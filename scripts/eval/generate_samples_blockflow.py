@@ -52,18 +52,33 @@ LM1B_TOKENIZATION_CONFIG = {
 
 
 def build_lm1b_blockflow_model(
-    tokenizer, commit_size: int = 16, flow_scope: str = "all_remaining"
+    tokenizer,
+    commit_size: int = 16,
+    flow_scope: str = "all_remaining",
+    hidden_size: int = 512,
+    num_layers: int = 24,
+    n_heads: int = 8,
+    gaussian_logit_residual: bool = False,
+    evidence_scale: float = 1.0,
+    evidence_max_coeff: float = 50.0,
 ) -> AdaptiveBlockFlow:
+    backbone_config = dict(LM1B_BACKBONE_CONFIG)
+    backbone_config.update(
+        hidden_size=hidden_size, num_layers=num_layers, n_heads=n_heads
+    )
     config = AdaptiveBlockFlowConfig(
         commit_size=commit_size,
         sampling_eps=1e-3,
         length=128,
-        backbone_config=dict(LM1B_BACKBONE_CONFIG),
+        backbone_config=backbone_config,
         noise_config=None,
         tokenization_config=dict(LM1B_TOKENIZATION_CONFIG),
         attn_backend="sdpa",
         flow_scope=flow_scope,
         active_attention="isolated_blocks",
+        gaussian_logit_residual=gaussian_logit_residual,
+        evidence_scale=evidence_scale,
+        evidence_max_coeff=evidence_max_coeff,
     )
     return AdaptiveBlockFlow(config, tokenizer=tokenizer)
 
@@ -94,13 +109,29 @@ def load_composer_checkpoint_into_model(
 
 
 def load_blockflow_checkpoint(
-    checkpoint_path: str, tokenizer, device: torch.device
+    checkpoint_path: str,
+    tokenizer,
+    device: torch.device,
+    hidden_size: int = 512,
+    num_layers: int = 24,
+    n_heads: int = 8,
+    gaussian_logit_residual: bool = False,
+    evidence_scale: float = 1.0,
+    evidence_max_coeff: float = 50.0,
 ) -> tuple[AdaptiveBlockFlow, dict]:
     """Loads a composer-native `AdaptiveBlockFlow` checkpoint (`ckpt["state"]
     ["model"]`, keys prefixed `"model."`). Returns the model (in eval mode,
     on `device`) and a small metadata dict (batch number if recoverable,
     checkpoint path, file mtime) for honest result reporting."""
-    model = build_lm1b_blockflow_model(tokenizer)
+    model = build_lm1b_blockflow_model(
+        tokenizer,
+        hidden_size=hidden_size,
+        num_layers=num_layers,
+        n_heads=n_heads,
+        gaussian_logit_residual=gaussian_logit_residual,
+        evidence_scale=evidence_scale,
+        evidence_max_coeff=evidence_max_coeff,
+    )
     model, missing, unexpected, ckpt = load_composer_checkpoint_into_model(
         model, checkpoint_path
     )
@@ -246,6 +277,16 @@ def main():
     parser.add_argument("--num-flow-steps", type=int, default=16)
     parser.add_argument("--commit-size", type=int, default=16)
     parser.add_argument("--flow-scope", default="all_remaining")
+    parser.add_argument("--hidden-size", type=int, default=512)
+    parser.add_argument("--num-layers", type=int, default=24)
+    parser.add_argument("--n-heads", type=int, default=8)
+    parser.add_argument(
+        "--gaussian-logit-residual",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument("--evidence-scale", type=float, default=1.0)
+    parser.add_argument("--evidence-max-coeff", type=float, default=50.0)
     parser.add_argument("--base-seed", type=int, default=1234)
     parser.add_argument("--tokenizer", default="bert-base-uncased")
     parser.add_argument("--device", default="cuda:0")
@@ -269,10 +310,26 @@ def main():
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
 
-    model, metadata = load_blockflow_checkpoint(args.checkpoint_path, tokenizer, device)
+    model, metadata = load_blockflow_checkpoint(
+        args.checkpoint_path,
+        tokenizer,
+        device,
+        hidden_size=args.hidden_size,
+        num_layers=args.num_layers,
+        n_heads=args.n_heads,
+        gaussian_logit_residual=args.gaussian_logit_residual,
+        evidence_scale=args.evidence_scale,
+        evidence_max_coeff=args.evidence_max_coeff,
+    )
     model.flow_scope = args.flow_scope
     metadata["flow_scope"] = args.flow_scope
     metadata["commit_size"] = args.commit_size
+    metadata["hidden_size"] = args.hidden_size
+    metadata["num_layers"] = args.num_layers
+    metadata["n_heads"] = args.n_heads
+    metadata["gaussian_logit_residual"] = args.gaussian_logit_residual
+    metadata["evidence_scale"] = args.evidence_scale
+    metadata["evidence_max_coeff"] = args.evidence_max_coeff
     metadata["num_flow_steps"] = args.num_flow_steps
     metadata["max_new_tokens"] = args.max_new_tokens
     metadata["base_seed"] = args.base_seed

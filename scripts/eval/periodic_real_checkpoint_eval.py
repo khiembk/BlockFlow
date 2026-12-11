@@ -164,6 +164,7 @@ def evaluate_checkpoint(
     reference_subsets_json: Path,
     num_samples: int,
     device: str,
+    extra_generate_args: list | None = None,
 ) -> dict:
     work_dir.mkdir(parents=True, exist_ok=True)
     snapshot_path = work_dir / f"snapshot_ba{batch}.pt"
@@ -193,7 +194,8 @@ def evaluate_checkpoint(
             "--device",
             device,
             "--capture-entropy-at-commit",
-        ],
+        ]
+        + (extra_generate_args or []),
         work_dir / f"generate_ba{batch}.log",
     )
     if gen_rc != 0:
@@ -277,6 +279,16 @@ def main():
     parser.add_argument("--num-samples", type=int, default=100)
     parser.add_argument("--poll-seconds", type=float, default=120.0)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument(
+        "--extra-generate-arg",
+        action="append",
+        default=[],
+        help=(
+            "Extra CLI arg to forward verbatim to generate_samples_blockflow.py "
+            "(repeatable), e.g. --extra-generate-arg --hidden-size "
+            "--extra-generate-arg 256"
+        ),
+    )
     args = parser.parse_args()
 
     checkpoint_dir = Path(args.checkpoint_dir)
@@ -318,6 +330,7 @@ def main():
                         reference_subsets_json=Path(args.reference_subsets_json),
                         num_samples=args.num_samples,
                         device=args.device,
+                        extra_generate_args=args.extra_generate_arg,
                     )
                 except Exception as error:  # noqa: BLE001 - never crash the watcher
                     result = {
