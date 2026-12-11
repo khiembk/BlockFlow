@@ -76,6 +76,9 @@ class AdaptiveBlockFlowConfig(DenoiserConfig):
         window_size: Optional[int] = None,
         flow_scope: str = "all_remaining",
         active_attention: str = "isolated_blocks",
+        gaussian_logit_residual: bool = False,
+        evidence_scale: float = 1.0,
+        evidence_max_coeff: float = 50.0,
         **kwargs: Any,
     ):
         super().__init__(**kwargs)
@@ -93,6 +96,74 @@ class AdaptiveBlockFlowConfig(DenoiserConfig):
             )
         self.flow_scope = flow_scope
         self.active_attention = active_attention
+        # Optional, default-OFF Gaussian-evidence logit residual (see
+        # docs/blockflow_gaussian_evidence_audit.md and
+        # docs/blockflow_gaussian_evidence_results.md for the derivation and
+        # the motivating diagnostic). When `gaussian_logit_residual=False`,
+        # `apply_gaussian_evidence_residual` below is a strict no-op -- every
+        # existing checkpoint/config's behavior is unchanged.
+        self.gaussian_logit_residual = gaussian_logit_residual
+        self.evidence_scale = evidence_scale
+        self.evidence_max_coeff = evidence_max_coeff
+
+
+def apply_gaussian_evidence_residual(
+    logits: torch.Tensor,
+    continuous_states: torch.Tensor,
+    t: torch.Tensor,
+    active_mask: torch.BoolTensor,
+    enabled: bool,
+    evidence_scale: float,
+    evidence_max_coeff: float,
+) -> torch.Tensor:
+    """Optional logit residual injecting closed-form local Gaussian evidence
+    (docs/blockflow_gaussian_evidence_results.md): under the training
+    interpolant `z_t = (1-t)*x0 + t*one_hot(y)` with `x0 ~ N(0, I_V)`,
+    `log p(z_t | y=v) = const(z_t, t) + beta(t) * z_t[v]` with
+    `beta(t) = t / (1-t)^2` (verified exact in
+    `tests/test_gaussian_evidence_channel.py`).
+    `effective_logits = logits + evidence_scale * clip(beta(t),
+    max=evidence_max_coeff) * z_t`.
+
+    Single shared helper for both the training log_softmax/CE path
+    (`AdaptiveBlockFlow._forward`) and every inference Euler step
+    (`_solve_flow_round`) -- do not duplicate this formula elsewhere.
+
+    - `enabled=False` is a strict no-op: `logits` is returned completely
+      unmodified (not "residual computed then multiplied by zero"), so the
+      default configuration is bitwise-identical to code that predates this
+      helper existing.
+    - `t` may be `(B,)` (one shared time per example, `active_attention=
+      "joint_bidirectional"`) or `(B, L)` (per-position time, `"isolated_blocks"`/
+      `"block_causal"`) -- `logits`/`continuous_states` are always `(B, L, V)`.
+    - The residual is computed entirely in FP32 regardless of the ambient
+      dtype/autocast, and is only ever applied where `active_mask` is True
+      (via `torch.where`, which does not propagate NaN/Inf from the unselected
+      branch) -- clean/committed positions' logits are returned byte-for-byte
+      unchanged whether the flag is on or off.
+    - `(1-t)` is clamped away from exact zero *before* squaring (so the
+      denominator itself can never literally divide by zero, even transiently,
+      at `t == 1.0`), and the resulting `beta(t)` is additionally capped at
+      `evidence_max_coeff` -- `beta(t)` is unbounded as `t -> 1` by
+      construction (see `test_beta_requires_stable_clip_near_t_equals_1`),
+      so both guards are genuinely load-bearing, not defensive overkill.
+    """
+    if not enabled:
+        return logits
+    orig_dtype = logits.dtype
+    logits_fp32 = logits.to(torch.float32)
+    z_fp32 = continuous_states.to(torch.float32)
+    t_fp32 = t.to(torch.float32)
+
+    one_minus_t = (1.0 - t_fp32).clamp(min=1e-6)
+    beta = (t_fp32 / one_minus_t**2).clamp(max=evidence_max_coeff)
+    beta = beta[:, None, None] if beta.dim() == 1 else beta[:, :, None]
+
+    residual = evidence_scale * beta * z_fp32
+    effective = torch.where(
+        active_mask[..., None], logits_fp32 + residual, logits_fp32
+    )
+    return effective.to(orig_dtype)
 
 
 class AdaptiveBlockFlow(Denoiser):
@@ -160,12 +231,39 @@ class AdaptiveBlockFlow(Denoiser):
         self.window_size = config.window_size
         self.flow_scope = config.flow_scope
         self.active_attention = config.active_attention
+        self.gaussian_logit_residual = config.gaussian_logit_residual
+        self.evidence_scale = config.evidence_scale
+        self.evidence_max_coeff = config.evidence_max_coeff
         # See src/denoiser/time_reparam.py: for this vocab size, raw
         # interpolation time t is NOT uniform in task difficulty -- most of
         # [0,1] is either trivial or unsolvable. Sampling (training) and
         # step-spacing (generation) happen in tau (uniform-in-difficulty)
         # space instead, mapped through this vocab-size-specific LUT.
         self._time_reparam = TimeReparam(vocab_size=self.vocab_size)
+
+    def _forward(
+        self,
+        backbone_output: torch.Tensor,
+        denoiser_inputs: DenoiserInput,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        """Overrides the base class's default (`backbone_output.log_softmax(-1)`)
+        to optionally inject the Gaussian-evidence residual on raw logits
+        first (see `apply_gaussian_evidence_residual`). When
+        `self.gaussian_logit_residual` is False, this is bitwise-identical to
+        the inherited base-class behavior -- the helper returns
+        `backbone_output` untouched."""
+        del kwargs
+        effective_logits = apply_gaussian_evidence_residual(
+            backbone_output,
+            denoiser_inputs.continuous_states,
+            denoiser_inputs.t,
+            denoiser_inputs.active_mask,
+            enabled=self.gaussian_logit_residual,
+            evidence_scale=self.evidence_scale,
+            evidence_max_coeff=self.evidence_max_coeff,
+        )
+        return effective_logits.log_softmax(-1)
 
     def _window_tokens_mask(self, active_mask: torch.BoolTensor) -> torch.FloatTensor:
         """Restricts the scored (loss) positions to the nearest `window_size`
@@ -534,6 +632,15 @@ class AdaptiveBlockFlow(Denoiser):
             )
             nfe += 1
             logits = getattr(backbone_output, "logits", backbone_output)
+            logits = apply_gaussian_evidence_residual(
+                logits,
+                z,
+                t_cur,
+                active_mask,
+                enabled=self.gaussian_logit_residual,
+                evidence_scale=self.evidence_scale,
+                evidence_max_coeff=self.evidence_max_coeff,
+            )
             p_theta = logits.softmax(dim=-1)
             if request_hidden_states and is_last_step:
                 hidden_state = backbone_output.hidden_states[0]
