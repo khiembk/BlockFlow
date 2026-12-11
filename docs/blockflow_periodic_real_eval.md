@@ -142,3 +142,105 @@ produces generations very far from human-like text. This is expected at
 this stage, not a sign anything is broken. The real signal will be the
 trend across 24k, 36k, ..., 120k as the automated watcher accumulates more
 points.
+
+## Accumulated real-checkpoint-eval results (updated as the run progresses)
+
+All numbers below are real, taken directly from
+`/scratch/khiem.tran@ad.wsu.edu/blockflow_mauve_eval/periodic/manifest.json`
+and the training log. Never invented.
+
+| Batch | Entropy-at-commit (nats) | gen_ppl (gpt2-large) | MAUVE (N=100, mean +/- std) | Status |
+|---|---|---|---|---|
+| 20,000 (ad hoc) | 8.526 | 8,169.2 | 0.00503 +/- 0.00070 | complete |
+| 24,000 | 7.738 | 6,101.5 | 0.00669 +/- 0.00143 | complete |
+| 36,000 | 5.373 | 2,376.4 | 0.02589 +/- 0.00622 | complete |
+| 48,000 | 4.345 | 1,445.7 | 0.08858 +/- 0.03565 | complete |
+| 60,000 / 72,000 / 84,000 | -- | -- | -- | **permanently lost** -- see "Bug: epoch-0-hardcoded checkpoint lookup" below |
+| 96,000 | (in progress as of this writing) | | | |
+
+**Trend (through the points we have)**: MAUVE improved roughly 18x from
+20k to 48k (0.005 -> 0.089) and gen_ppl dropped roughly 5.6x (8,169 ->
+1,446) over the same span -- real, consistent improvement, but still
+*far* below anything resembling coherent text (a good/human-level MAUVE
+score is typically in the 0.7-0.9+ range).
+
+### Internal training eval (teacher-forced, full 306,688-row test set, every 4,000 steps)
+
+| Batch | Eval Loss | Eval PPL |
+|---|---|---|
+| 24,000 | -- | 48.70 |
+| 36,000 | -- | 32.67 |
+| 48,000 | -- | 28.47 |
+| 60,000 | 2.8344 | 26.01 |
+| 72,000 | 2.7738 | 24.46 |
+| 84,000 | 2.7266 | 23.24 |
+| 92,000 | 2.7102 | 22.77 |
+| 96,000 | 2.6988 | 22.54 |
+
+Monotonically decreasing throughout, no overfitting/divergence signal, but
+the per-4,000-step improvement has roughly halved in the back half of the
+run (consistent with the `cosine_annealing_with_warmup` LR schedule
+annealing toward its `t_max=120000`, `alpha_f=0.0` endpoint -- some of this
+deceleration is the schedule winding down, not necessarily a hard capacity
+ceiling).
+
+## Incident: training crash and resume (batch ~24,000, 2026-12-09)
+
+The training job reached batch 24,000 cleanly, then was killed by an
+external `SIGTERM` (`received shutdown signal signal=terminated` in the
+log) correlating with a Claude Code session boundary -- not a training bug,
+not OOM, not a NCCL failure. The run had been launched via the harness's
+background-task tracking rather than `nohup`+`disown`, which made it
+vulnerable to this. Lesson applied immediately: every long-running process
+launched for the rest of this session (training resume, the periodic
+watcher) uses `nohup ... & disown` specifically so it survives this kind of
+event.
+
+Resuming via `composer.trainer.load_path=<ep0-ba20000-rank0.pt>` initially
+*hung* -- `py-spy` showed the process genuinely progressing (different
+stack frames across repeated dumps: collator padding -> HF `datasets`
+tensorization -> `pin_memory`) but at a tiny fraction of normal speed.
+Root cause, confirmed via `uptime`: the shared host was severely
+CPU-oversubscribed (`load average` 73-87 on a 48-core machine, from other
+users' concurrent jobs) -- not a code bug. Two things were tried/changed
+along the way:
+- `+composer.trainer.load_ignore_keys=[state/dataset_state]` to skip
+  replaying the exact dataloader position on resume (model/optimizer/EMA
+  state still restore correctly; only the data iteration order restarts
+  fresh rather than exactly replaying the consumed portion). Kept as a
+  reasonable, low-risk choice, though the system-load finding means it
+  likely wasn't the actual fix for the slowness.
+- Verified the LM1B training dataset itself is clean (`input_ids` length
+  is exactly 128 for all 30,301,028 rows, zero outliers) before concluding
+  the slowness was pure CPU contention rather than a pathological example.
+
+Training resumed successfully from batch 20,000 once system load eased and
+has been running continuously since (now past the crash point, into epoch
+2 of the dataset, with eval metrics continuing the identical pre-crash
+improvement trend -- no quality regression from the incident).
+
+## Bug: epoch-0-hardcoded checkpoint lookup in the periodic watcher
+
+`periodic_real_checkpoint_eval.py` originally looked up a target batch's
+checkpoint via the literal path `checkpoint_dir / f"ep0-ba{batch}-rank0.pt"`
+-- hardcoding epoch 0. Composer's checkpoint filenames embed the *epoch*
+they were saved under (`ep0-ba24000-rank0.pt`, `ep1-ba96000-rank0.pt`, ...),
+which increments whenever training crosses an epoch boundary (here, partway
+through the second traversal of the 30.3M-row LM1B train set, around batch
+~85,000-92,000). Every checkpoint saved after that rollover genuinely
+existed on disk but under an `ep1-` prefix the watcher never checked --
+so it logged `"status": "skipped_missing_checkpoint_file"` for 60,000,
+72,000, and 84,000 even though (at least for a while) the files were real
+and present.
+
+**Fix**: `find_checkpoint_for_batch()` now matches any `ep{E}-ba{batch}-
+rank0.pt` via the same `CHECKPOINT_RE` regex `find_latest_checkpoint()`
+already used correctly, regardless of epoch number.
+
+**Consequences**: 60,000/72,000/84,000 are unrecoverable -- `save_num_
+checkpoints_to_keep=1` means each subsequent save deletes the prior
+checkpoint file, and by the time the bug was found and fixed, all three
+had already been overwritten by later saves. 96,000 was still the current
+(not-yet-evicted) checkpoint at the moment the bug was found, so it was
+recovered: removed its erroneous manifest entry and restarted the watcher
+with the fix in place before the next save (at 100,000) could evict it.
