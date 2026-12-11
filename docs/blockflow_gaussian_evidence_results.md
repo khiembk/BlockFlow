@@ -135,3 +135,166 @@ Full JSON (all tau bins, both variants, checkpoint metadata, dataset seeds):
 written at runtime by `scripts/eval/run_gaussian_evidence_p1.py
 --output-path <path>`; not committed to the repo (reproducible from the
 checkpoint + script, not a static artifact worth tracking in git).
+
+## 4. P2 — optional Gaussian logit residual (code + tests, default OFF)
+
+Implements the motivating diagnostic from section 3 above as an opt-in,
+default-off inference-time nudge: inject the same closed-form Gaussian
+evidence `beta(t)*z_t` that the P1 channel used, directly into the network's
+own logits, so the network's posterior can use it too instead of only its
+learned context. Does **not** change Stage-1's algorithm, interpolant, CE
+objective, time reparameterization, attention modes, Stage-2 controller, or
+pretrained weights -- strictly additive and bit-identical when disabled.
+
+### Formula as implemented
+
+```
+effective_logits = backbone_logits + evidence_scale * clip(t/(1-t)**2, max=evidence_max_coeff) * z_t
+```
+
+applied only where `active_mask` is True (never to clean/committed
+positions), computed in FP32 regardless of ambient autocast, with `(1-t)`
+clamped away from exact zero *before* squaring (so the denominator itself
+never divides by zero even at literal `t=1.0`) in addition to the
+`evidence_max_coeff` cap on `beta(t)` itself (shown in P1's toy tests to be
+genuinely unbounded as `t -> 1`, not a hypothetical concern).
+
+New `AdaptiveBlockFlowConfig` fields (`src/denoiser/blockflow.py`), all
+opt-in, default reproduces every existing config/checkpoint exactly:
+`gaussian_logit_residual: bool = False`, `evidence_scale: float = 1.0`,
+`evidence_max_coeff: float = 50.0`.
+
+### Design decisions
+
+- **One shared helper**, `apply_gaussian_evidence_residual`
+  (`src/denoiser/blockflow.py`), called from exactly the two injection
+  points the P0 audit identified:
+  - Training: `AdaptiveBlockFlow._forward` (new override of the base
+    class's default `_forward`) applies the residual to raw backbone logits
+    *before* `log_softmax`.
+  - Generation/rollout: inside `_solve_flow_round`'s Euler loop, applied to
+    raw logits *before* `softmax`, immediately upstream of
+    `p_theta = logits.softmax(dim=-1)`. Both `generate` and
+    `rollout_for_grpo` share this one method, so both get the residual for
+    free with no duplicated code.
+  - `tests/test_blockflow_gaussian_evidence_integration.py::test_training_and_generation_paths_both_call_the_shared_helper`
+    verifies structurally (via a wrapped mock) that both call sites actually
+    invoke the same function object, rather than re-deriving the Euler math
+    by hand.
+- **`enabled=False` is a true no-op**: the helper's first line is
+  `if not enabled: return logits` -- the exact same tensor object comes
+  back, zero extra compute, not "residual computed then zeroed."
+  `test_flag_off_forward_bitwise_identical_to_base_class_log_softmax`
+  confirms the override reproduces `backbone_output.log_softmax(-1)`
+  (the literal pre-P2 base-class behavior) via `torch.equal`, not just
+  `allclose`.
+- **`evidence_scale=0.0` with the flag ON is a distinct, testable
+  configuration from flag OFF**, per the task brief: it runs the full
+  tensor computation (returns a new tensor, not the same object) but lands
+  on numerically identical values, since the residual itself is exactly
+  zero (`test_scale_zero_with_flag_on_is_distinct_codepath_but_numerically_equivalent`).
+  Confirmed again empirically in the P2 smoke run below: `residual_on_scale_0.0`'s
+  numbers are identical to `baseline_flag_off`'s.
+- **Masking uses `torch.where`, not multiply-by-mask**: `torch.where`
+  does not evaluate or propagate whatever value sits in the unselected
+  branch, so even if `t` at non-active positions is extreme or edge-valued,
+  clean/committed logits come back byte-for-byte unchanged
+  (`test_inactive_positions_never_modified_even_when_enabled`).
+- Shape handling: `t` is accepted as `(B,)` (shared time,
+  `active_attention="joint_bidirectional"`, and the single global time
+  generation always uses) or `(B, L)` (per-position time,
+  `"isolated_blocks"`/`"block_causal"` training) -- both broadcast correctly
+  against `(B, L, V)` logits/`z_t`.
+
+### Tests
+
+`tests/test_gaussian_evidence_residual.py` (7 tests, pure-tensor, no model):
+disabled-is-a-true-no-op, enabled output matches the P1 toy nonuniform-prior
+Bayes posterior through the actual production helper (not a reimplementation),
+`(B,)` and `(B,L)` shape handling with mixed active/padding masks, no
+NaN/Inf at `t=0.999/0.9999/1.0`, the cap provably binds (applied coefficient
+equals the cap exactly, not the uncapped value), inactive positions never
+modified, and the scale=0-vs-flag-off distinction above.
+
+`tests/test_blockflow_gaussian_evidence_integration.py` (5 tests, tiny
+CPU model, same fixture pattern as `tests/test_blockflow_smoke.py`):
+flag-off bitwise identity to the base class, flag-off training-loss
+determinism, enabled-mode finite loss/gradients/valid simplex at
+t=0.001/0.5/0.999/1.0, both call sites sharing the one helper (structural
+check via a wrapped mock), and no Stage-2 GRPO rollout regression when the
+flag is off (default).
+
+Full suite: **118/118 passing** (106 pre-P2 + 7 + 5), zero regressions.
+`ruff check` on every touched file: zero *new* errors
+(blockflow.py carries the same 9 pre-existing `E501` long-line violations it
+had at P1's HEAD, none introduced by this change; both new test files are
+fully clean).
+
+### Cap-activation frequency
+
+`scripts/eval/gaussian_evidence_p2_smoke.py` computes, for a grid of
+`tau in {0.1, 0.3, 0.5, 0.7, 0.9}`, whether the *uncapped* `beta(t)` would
+have exceeded `evidence_max_coeff=50.0` after mapping through the model's
+real vocab-aware `TimeReparam`:
+
+- **Tiny smoke model (`vocab_size=64`)**: t only reaches `~0.79` at
+  `tau=0.9`, `beta_uncapped` tops out at `~17.9` -- **the cap never binds**
+  (`fraction_capped = 0.0`) anywhere in this tau grid, for this vocab size.
+- **Real deployed vocab size (`vocab_size=30522`, the actual LM1B config)**,
+  computed analytically via `TimeReparam(vocab_size=30522).tau_to_t` directly
+  (no model needed):
+
+  | tau | t | beta(t) uncapped | capped at 50? |
+  |---|---|---|---|
+  | 0.10 | 0.7359 | 10.55 | no |
+  | 0.30 | 0.7812 | 16.32 | no |
+  | 0.50 | 0.8045 | 21.04 | no |
+  | 0.70 | 0.8233 | 26.38 | no |
+  | 0.90 | 0.8450 | 35.18 | no |
+  | 0.95 | 0.8537 | 39.87 | no |
+  | 0.99 | 0.8676 | 49.51 | no (just under) |
+  | 0.999 | 0.8805 | 61.66 | **yes** |
+  | 0.9999 | 0.8895 | 72.79 | **yes** |
+
+  With the default `sampling_eps=1e-3` (training samples `tau` in
+  `[0.001, 0.999]`), the cap only binds in roughly the top ~0.1% tail of the
+  tau range -- for the real 30522-vocab model, `evidence_max_coeff=50.0` is
+  mostly inactive and only guards the extreme edge near `t->1`, exactly the
+  regime P1 showed the channel posterior becomes most informative (and where
+  `beta(t)` is mathematically guaranteed to blow up). This is a fact about
+  this exact config, not a general claim -- a smaller or larger vocab size
+  would shift the LUT and change these numbers.
+
+### `evidence_scale` sweep (tiny CPU smoke test, observational only)
+
+Two fixed training examples, a freshly-initialized tiny model
+(`hidden_size=32`, 2 layers, `vocab_size=64`), 80 Adam steps overfitting that
+fixed batch, then loss/accuracy measured by forcing `t` to each of
+`tau in {0.1,...,0.9}`'s mapped value at eval time. **This is a 2-example,
+80-step, from-scratch CPU toy -- explicitly not a substitute for P3's real
+~30M arms A/B pilot, and no winner is being declared from it.**
+
+| config | final train loss | loss @ tau=0.1 | loss @ tau=0.5 | loss @ tau=0.9 | acc @ tau=0.1 | acc @ tau=0.9 |
+|---|---|---|---|---|---|---|
+| flag off (baseline) | 0.632 | 1.013 | 0.532 | 0.309 | 0.625 | 0.750 |
+| on, scale=0.0 | 0.632 | 1.013 | 0.532 | 0.309 | 0.625 | 0.750 |
+| on, scale=0.25 | 0.337 | 2.116 | 0.803 | 0.058 | 0.500 | 0.625 |
+| on, scale=0.5 | 0.076 | 1.162 | 0.303 | 0.005 | 0.875 | 0.750 |
+| on, scale=1.0 | 0.123 | 1.590 | 0.750 | 0.002 | 0.500 | 0.500 |
+
+Observations (not conclusions): `scale=0.0` with the flag on reproduces the
+flag-off row exactly (both design claims above hold numerically, as
+expected). Every nonzero `evidence_scale` reaches a much lower high-`t`
+(`tau=0.9`) loss than the flag-off baseline on this tiny overfit task --
+consistent with, but far too small a signal to confirm, the P1 finding that
+high-t is where the channel's extra evidence helps most. The low-`t`
+(`tau=0.1`) loss gets *worse* for every nonzero scale tested here, and
+`scale=0.5` (not `1.0`) gives the lowest final training loss and best
+low-`t` accuracy in this run -- i.e., **`evidence_scale=1.0` is not
+automatically the best setting even in this tiny regime**, consistent with
+the task brief's explicit instruction not to assume it. With only 2 training
+examples and ~7-8 active positions per time bin at eval, none of these
+per-bin numbers are statistically meaningful; they are reported as the
+required raw observation, not as a recommendation. The real comparison is
+P3's job.
+
