@@ -166,13 +166,35 @@ def entropy_at_commit_positions(
     probabilities, per `_solve_flow_round`) at exactly the positions that
     get committed that round -- the real uncertainty the model had at the
     moment it decided, as opposed to a later teacher-forced re-scoring."""
+    probs = _probs_at_commit_positions(p_theta, active_mask, commit_size)
+    if probs is None:
+        return []
+    entropy = -(probs * torch.log(probs.clamp_min(1e-12))).sum(dim=-1)
+    return entropy.detach().cpu().tolist()
+
+
+def _probs_at_commit_positions(
+    p_theta: torch.Tensor, active_mask: torch.Tensor, commit_size: int
+) -> torch.Tensor | None:
     active_positions = active_mask[0].nonzero(as_tuple=True)[0]
     commit_positions = active_positions[:commit_size]
     if commit_positions.numel() == 0:
+        return None
+    return p_theta[0, commit_positions]
+
+
+def max_prob_at_commit_positions(
+    p_theta: torch.Tensor, active_mask: torch.Tensor, commit_size: int
+) -> list[float]:
+    """Same commit-position selection as `entropy_at_commit_positions`
+    (P4-0A: real, non-teacher-forced max-probability at the moment of
+    commitment -- used for the `>0.9`/`>0.99` confidence-fraction metrics).
+    Additive, does not change `entropy_at_commit_positions`'s existing
+    return shape/semantics."""
+    probs = _probs_at_commit_positions(p_theta, active_mask, commit_size)
+    if probs is None:
         return []
-    probs = p_theta[0, commit_positions]
-    entropy = -(probs * torch.log(probs.clamp_min(1e-12))).sum(dim=-1)
-    return entropy.detach().cpu().tolist()
+    return probs.max(dim=-1).values.detach().cpu().tolist()
 
 
 def generate_samples(
@@ -188,7 +210,7 @@ def generate_samples(
     checkpoint_every: int = 20,
     partial_output_path: str | None = None,
     capture_entropy_at_commit: bool = False,
-) -> tuple[list[str], float, list[float]]:
+) -> tuple[list[str], float, list[float], list[float]]:
     """Unconditional generation: seeds every sample from a single BOS token,
     matching this repo's own established convention in
     `scripts/eval/uncond_gen_ppl.py` (`input_ids =
@@ -213,6 +235,7 @@ def generate_samples(
     `entropy_at_commit_positions`)."""
     samples = []
     all_entropies: list[float] = []
+    all_max_probs: list[float] = []
     start = time.time()
     bos_id = model.bos_token_id
     assert bos_id is not None, "model.bos_token_id is not set -- cannot seed generation"
@@ -226,6 +249,9 @@ def generate_samples(
         if capture_entropy_at_commit:
             all_entropies.extend(
                 entropy_at_commit_positions(p_theta, active_mask, model.commit_size)
+            )
+            all_max_probs.extend(
+                max_prob_at_commit_positions(p_theta, active_mask, model.commit_size)
             )
         return p_theta, active_mask, hidden_state, nfe
 
@@ -265,7 +291,7 @@ def generate_samples(
         model._solve_flow_round = original_solve_flow_round
 
     total_elapsed = time.time() - start
-    return samples, total_elapsed, all_entropies
+    return samples, total_elapsed, all_entropies, all_max_probs
 
 
 def main():
@@ -342,7 +368,7 @@ def main():
     )
 
     partial_output_path = str(Path(args.output_path).with_suffix(".partial.json"))
-    samples, elapsed, entropies = generate_samples(
+    samples, elapsed, entropies, max_probs = generate_samples(
         model=model,
         tokenizer=tokenizer,
         num_samples=args.num_samples,
@@ -369,10 +395,24 @@ def main():
     if args.capture_entropy_at_commit:
         entropy_path = output_path.with_suffix(".entropy.json")
         mean_entropy = (sum(entropies) / len(entropies)) if entropies else None
+        frac_gt_90 = (
+            sum(1 for p in max_probs if p > 0.9) / len(max_probs) if max_probs else None
+        )
+        frac_gt_99 = (
+            sum(1 for p in max_probs if p > 0.99) / len(max_probs) if max_probs else None
+        )
         entropy_payload = {
             "num_committed_positions": len(entropies),
             "mean_entropy_at_commit_nats": mean_entropy,
             "entropies": entropies,
+            # P4-0A: max-probability at commit time -- additive field, does
+            # not change the pre-existing keys above.
+            "max_probs": max_probs,
+            "mean_max_prob_at_commit": (
+                sum(max_probs) / len(max_probs) if max_probs else None
+            ),
+            "frac_max_prob_gt_0.9": frac_gt_90,
+            "frac_max_prob_gt_0.99": frac_gt_99,
         }
         entropy_path.write_text(json.dumps(entropy_payload, indent=2) + "\n")
         print(f"Wrote entropy-at-commit ({mean_entropy}) to {entropy_path}")
