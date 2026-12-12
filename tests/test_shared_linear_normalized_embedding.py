@@ -313,3 +313,101 @@ def test_normalized_one_hot_consistency_with_shared_linear_at_tau_one_limit():
     via_normalized = model._embed_continuous(one_hot_z, t)
     via_lookup = model.vocab_embed(y).unsqueeze(0)
     torch.testing.assert_close(via_normalized, via_lookup, atol=2e-3, rtol=2e-3)
+
+
+def test_normalized_uses_physical_t_not_a_decoupled_tau_like_variable():
+    """P6 requirement: prove the normalization denominator tracks the actual
+    `t` passed in (the physical flow time used to build `z`), not some other
+    conditioning/reparameterized variable that happens to be floating around
+    the call site. Holds `z` fixed and varies only `t` -- output MUST change
+    with the known closed-form denominator. Separately, a `tau`-labeled
+    quantity that does NOT flow into `_embed_continuous` at all cannot affect
+    the output by construction (there is no second time argument on this
+    method) -- demonstrated by confirming two calls with identical `t` but
+    semantically different 'intended' pre-reparameterized tau values (never
+    passed to `_embed_continuous`) give bit-identical results."""
+    model = _make_model("shared_linear_normalized", seed=5)
+    z = torch.randn(2, 3, VOCAB_SIZE)
+
+    t_a = torch.full((2,), 0.2)
+    t_b = torch.full((2,), 0.8)
+    out_a = model._embed_continuous(z, t_a)
+    out_b = model._embed_continuous(z, t_b)
+    assert not torch.allclose(out_a, out_b), (
+        "output must change when the physical t used to build z changes"
+    )
+
+    denom_a = math.sqrt(0.2**2 + (1.0 - 0.2) ** 2 * VOCAB_SIZE)
+    denom_b = math.sqrt(0.8**2 + (1.0 - 0.8) ** 2 * VOCAB_SIZE)
+    raw = z @ model.vocab_embed.embedding
+    torch.testing.assert_close(out_a, raw / denom_a, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_b, raw / denom_b, atol=1e-5, rtol=1e-5)
+
+    # A second call with the SAME t=0.2 (even if some other, unrelated
+    # pre-reparameterized "tau" value differs in a caller's own bookkeeping)
+    # must reproduce out_a exactly -- `_embed_continuous` has no second time
+    # argument, so nothing else could have leaked in.
+    out_a_again = model._embed_continuous(z, t_a.clone())
+    torch.testing.assert_close(out_a, out_a_again, atol=0.0, rtol=0.0)
+
+
+def test_normalized_training_and_inference_call_sites_agree_given_same_z_t():
+    """Train/inference parity: `_prepare_inputs` (training path) and
+    `_solve_flow_round`'s per-Euler-step construction (inference path) both
+    ultimately call `ContinuousDIT.forward(..., t=t, continuous_states=z)`
+    with whatever `t`/`z` pair each has built. This test proves
+    `_embed_continuous` itself is a pure function of its `(z, t)` arguments
+    with no hidden path-dependent state -- given the identical `(z, t)` pair
+    (as both real call sites independently guarantee they pass, per
+    `src/denoiser/blockflow.py`'s `_prepare_inputs` and `_solve_flow_round`
+    both constructing `z` from the same `t` before calling `forward`), the
+    two "paths" (simulated here as two independent calls) agree exactly."""
+    model = _make_model("shared_linear_normalized", seed=9)
+    t_shared = torch.tensor([0.3, 0.6])
+    epsilon = torch.randn(2, 3, VOCAB_SIZE)
+    y = torch.randint(0, VOCAB_SIZE, (2, 3))
+    one_hot_y = F.one_hot(y, VOCAB_SIZE).float()
+    t_broadcast = t_shared[:, None, None]
+    z_t = (1 - t_broadcast) * epsilon + t_broadcast * one_hot_y
+
+    # "Training-path-style" call.
+    out_train_path = model._embed_continuous(z_t, t_shared)
+    # "Inference-path-style" call -- rebuilds the identical (z, t) pair
+    # independently (mirroring _solve_flow_round's own z/t_cur construction)
+    # rather than reusing the tensor object, to catch any accidental
+    # aliasing-only agreement.
+    z_t_rebuilt = (1 - t_shared[:, None, None]) * epsilon + t_shared[
+        :, None, None
+    ] * one_hot_y
+    out_infer_path = model._embed_continuous(z_t_rebuilt, t_shared.clone())
+
+    torch.testing.assert_close(out_train_path, out_infer_path, atol=1e-6, rtol=1e-6)
+
+
+def test_wrong_embedding_mode_produces_different_output_not_silently_identical():
+    """Loading a `shared_linear_normalized`-intended checkpoint under the
+    plain `shared_linear` flag (a real configuration-mismatch risk this
+    session's P6 audit flagged -- the eval CLI's argparse `choices` list had
+    not been updated to include `shared_linear_normalized` at all, meaning a
+    caller could not even select the correct mode until fixed) must NOT
+    silently reproduce the same numbers: the two modes compute genuinely
+    different functions of `(z, t)` at any `t != 1`, so this is a real
+    correctness gap worth a standing regression guard, not just a one-off
+    fix. Checkpoint state_dict compatibility (no new/missing parameters
+    either way) is exactly why this mismatch could otherwise go unnoticed --
+    both modes load with zero missing/unexpected keys onto the identical
+    `vocab_embed.embedding`."""
+    model = _make_model("shared_linear_normalized", seed=11)
+    z = torch.randn(2, 3, VOCAB_SIZE)
+    t = torch.full((2,), 0.3)  # away from t=1, where the two modes would coincide
+
+    out_correct_mode = model._embed_continuous(z, t)
+
+    model.continuous_embedding_type = "shared_linear"  # simulate wrong-mode load
+    out_wrong_mode = model._embed_continuous(z, t)
+
+    assert not torch.allclose(out_correct_mode, out_wrong_mode), (
+        "shared_linear_normalized and shared_linear must disagree at t != 1 -- "
+        "if they silently matched, a wrong-mode checkpoint load would be "
+        "numerically undetectable"
+    )

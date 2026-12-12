@@ -321,7 +321,7 @@ def main():
     parser.add_argument("--evidence-max-coeff", type=float, default=50.0)
     parser.add_argument(
         "--continuous-embedding-type",
-        choices=["mlp", "shared_linear"],
+        choices=["mlp", "shared_linear", "shared_linear_normalized"],
         default="mlp",
     )
     parser.add_argument("--base-seed", type=int, default=1234)
