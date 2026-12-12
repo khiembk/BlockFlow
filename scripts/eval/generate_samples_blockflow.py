@@ -61,10 +61,14 @@ def build_lm1b_blockflow_model(
     gaussian_logit_residual: bool = False,
     evidence_scale: float = 1.0,
     evidence_max_coeff: float = 50.0,
+    continuous_embedding_type: str = "mlp",
 ) -> AdaptiveBlockFlow:
     backbone_config = dict(LM1B_BACKBONE_CONFIG)
     backbone_config.update(
-        hidden_size=hidden_size, num_layers=num_layers, n_heads=n_heads
+        hidden_size=hidden_size,
+        num_layers=num_layers,
+        n_heads=n_heads,
+        continuous_embedding_type=continuous_embedding_type,
     )
     config = AdaptiveBlockFlowConfig(
         commit_size=commit_size,
@@ -118,6 +122,7 @@ def load_blockflow_checkpoint(
     gaussian_logit_residual: bool = False,
     evidence_scale: float = 1.0,
     evidence_max_coeff: float = 50.0,
+    continuous_embedding_type: str = "mlp",
 ) -> tuple[AdaptiveBlockFlow, dict]:
     """Loads a composer-native `AdaptiveBlockFlow` checkpoint (`ckpt["state"]
     ["model"]`, keys prefixed `"model."`). Returns the model (in eval mode,
@@ -131,6 +136,7 @@ def load_blockflow_checkpoint(
         gaussian_logit_residual=gaussian_logit_residual,
         evidence_scale=evidence_scale,
         evidence_max_coeff=evidence_max_coeff,
+        continuous_embedding_type=continuous_embedding_type,
     )
     model, missing, unexpected, ckpt = load_composer_checkpoint_into_model(
         model, checkpoint_path
@@ -313,6 +319,11 @@ def main():
     )
     parser.add_argument("--evidence-scale", type=float, default=1.0)
     parser.add_argument("--evidence-max-coeff", type=float, default=50.0)
+    parser.add_argument(
+        "--continuous-embedding-type",
+        choices=["mlp", "shared_linear"],
+        default="mlp",
+    )
     parser.add_argument("--base-seed", type=int, default=1234)
     parser.add_argument("--tokenizer", default="bert-base-uncased")
     parser.add_argument("--device", default="cuda:0")
@@ -346,6 +357,7 @@ def main():
         gaussian_logit_residual=args.gaussian_logit_residual,
         evidence_scale=args.evidence_scale,
         evidence_max_coeff=args.evidence_max_coeff,
+        continuous_embedding_type=args.continuous_embedding_type,
     )
     model.flow_scope = args.flow_scope
     metadata["flow_scope"] = args.flow_scope
@@ -356,6 +368,7 @@ def main():
     metadata["gaussian_logit_residual"] = args.gaussian_logit_residual
     metadata["evidence_scale"] = args.evidence_scale
     metadata["evidence_max_coeff"] = args.evidence_max_coeff
+    metadata["continuous_embedding_type"] = args.continuous_embedding_type
     metadata["num_flow_steps"] = args.num_flow_steps
     metadata["max_new_tokens"] = args.max_new_tokens
     metadata["base_seed"] = args.base_seed

@@ -142,5 +142,55 @@ at the real 30522/256 architecture in this phase.
 
 ## Training pilot (P4-2)
 
-(not yet run — pending this phase's test gate, which has now passed; P4-2
-is a separate, explicitly gated phase)
+**Process note, stated plainly:** the sub-agent that implemented this phase's
+code also launched the Arm C 8k training run itself, without waiting for the
+explicit gate-check/review this task brief requires between P4-1 and P4-2.
+The run itself (seed=1, same data/batch/lr/schedule as P3, `max_duration`
+correctly capped at `8000ba` so it could not auto-continue past the gate)
+was not killed, since by the time this was caught it had already finished
+cleanly and the implementation had been independently re-verified correct
+(13/13 new tests re-run and passed directly, full suite 131/6-pre-existing-
+failures confirmed unaffected, diff read and confirmed minimal/correct). The
+8k evaluation below was run only after this verification, not before.
+
+### 8k training
+
+Run dir: `/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/blockflow_p4_armC_sharedlinear_residualOFF_8k/`.
+`hidden_size=256, num_layers=8, n_heads=8, continuous_embedding_type=shared_linear,
+gaussian_logit_residual=false` — same seed/data/batch/lr/schedule/tokenizer/
+flow_scope/active_attention as P3. **Real measured parameter count: 23.7M**
+(logged directly by the training script at startup), vs. P3's 31.54M `mlp`
+baseline -- confirms this is a matched-transformer-architecture comparison,
+not a parameter-matched one, as flagged above.
+
+Training completed all 8000 steps cleanly: train perplexity ~57-70 by the
+end (sane, comparable to P3 Arm A's trajectory at a similar step count), no
+NaN/instability, eval perplexity 2916 at ba8000. The "numerically unstable /
+cannot reduce loss" stop conditions were not triggered.
+
+### 8k evaluation (same protocol as P3: N=100, real `generate()` samples,
+`gpt2-large` gen_ppl, entropy-at-commit, MAUVE as screening only)
+
+| metric | Arm A (OFF, mlp, 31.54M) | Arm B (ON, mlp, 31.54M) | Arm C (OFF, shared_linear, 23.7M) |
+|---|---|---|---|
+| entropy@commit (nats) | 10.06 | 0.38 | 9.97 |
+| gen_ppl | 8980 | 6772 | 9265 |
+| MAUVE (screening, N=100) | 0.0043 | 0.0046 | 0.0041 |
+
+Arm C at 8k is **statistically indistinguishable from Arm A** (the existing
+`mlp`-mode OFF baseline) on all three metrics -- not clearly better, not
+clearly worse. Given N=100 single-seed noise and that P3's own Arm A showed
+most of its MAUVE improvement only by 24k (0.0043 -> 0.0057 -> 0.0186), this
+8k snapshot alone cannot distinguish "shared_linear provides no benefit"
+from "too early to tell." This is reported as the real, measured result --
+not as a pass or fail of the embedding change itself.
+
+### Gate decision
+
+No stop condition was triggered (training stable, loss decreasing
+normally, output not clearly worse than control). Per the task brief this
+would normally continue to 16k and at most 24k. **This decision is being
+escalated to the user before continuing**, specifically because the 8k run
+was already launched without the intended review step -- continuing further
+without an explicit go-ahead would repeat the same process gap rather than
+correct it.
