@@ -20,7 +20,7 @@ from src.backbone.dit import DIT
 
 log = logging.getLogger(__name__)
 
-CONTINUOUS_EMBEDDING_TYPES = ("mlp", "shared_linear")
+CONTINUOUS_EMBEDDING_TYPES = ("mlp", "shared_linear", "shared_linear_normalized")
 
 
 class ContinuousEmbedding(nn.Module):
@@ -56,10 +56,10 @@ class ContinuousDIT(DIT):
     At each position, the embedded representation is either:
       - ``self.vocab_embed(input_ids)`` (standard integer lookup) if the position
         is clean (source or already-committed), or
-      - ``self._embed_continuous(continuous_states)`` if the position is active
-        (uncommitted, holding a Gaussian-to-categorical flow state) --
-        `continuous_embedding_type="mlp"` (default) or `"shared_linear"`,
-        see `_embed_continuous`.
+      - ``self._embed_continuous(continuous_states, t)`` if the position is
+        active (uncommitted, holding a Gaussian-to-categorical flow state) --
+        `continuous_embedding_type="mlp"` (default), `"shared_linear"`, or
+        `"shared_linear_normalized"`, see `_embed_continuous`.
 
     Time conditioning (``t``) is applied via the existing AdaLN-Zero mechanism
     inherited from ``DIT``/``DDiTBlock``, either globally (``t`` shape ``(B,)``,
@@ -92,9 +92,10 @@ class ContinuousDIT(DIT):
             self.continuous_embed = ContinuousEmbedding(
                 dim=self.vocab_embed.embedding.shape[1], vocab_dim=self.vocab_size
             )
-        # else "shared_linear": no module/parameter constructed here at all --
-        # `_embed_continuous` below reuses `self.vocab_embed.embedding`
-        # directly, so there is nothing to register.
+        # else "shared_linear"/"shared_linear_normalized": no module/parameter
+        # constructed here at all -- `_embed_continuous` below reuses
+        # `self.vocab_embed.embedding` directly, so there is nothing to
+        # register (one optimizer slot for this matrix regardless of mode).
         if pretrained_embedding_model is not None:
             self._init_pretrained_token_embeddings(
                 pretrained_embedding_model, freeze=freeze_pretrained_embeddings
@@ -173,7 +174,11 @@ class ContinuousDIT(DIT):
             self.output_layer.linear.weight.requires_grad_(False)
             self.output_layer.linear.bias.requires_grad_(False)
 
-    def _embed_continuous(self, continuous_states: torch.FloatTensor) -> torch.Tensor:
+    def _embed_continuous(
+        self,
+        continuous_states: torch.FloatTensor,
+        t: Optional[torch.FloatTensor] = None,
+    ) -> torch.Tensor:
         """Projects the active-position continuous vocab-space state to model
         width. `"mlp"` (default) delegates to the untied `ContinuousEmbedding`
         module, unchanged. `"shared_linear"` (FLM-style) reuses
@@ -181,14 +186,48 @@ class ContinuousDIT(DIT):
         lookup, not a copy) via a plain matmul -- no `.detach()`, no second
         `nn.Parameter`, so there is exactly one optimizer slot for this
         matrix regardless of mode. No manual dtype/autocast handling is
-        needed: `@`/`torch.matmul` is one of autocast's own registered
-        lower-precision-cast ops (the same category `nn.Linear`/`F.linear`
-        falls into), so this behaves identically to every other linear op in
-        this backbone under `amp_bf16` -- both operands cast automatically
-        inside an autocast context, and run in plain fp32 outside one."""
+        needed for this mode: `@`/`torch.matmul` is one of autocast's own
+        registered lower-precision-cast ops (the same category
+        `nn.Linear`/`F.linear` falls into), so this behaves identically to
+        every other linear op in this backbone under `amp_bf16` -- both
+        operands cast automatically inside an autocast context, and run in
+        plain fp32 outside one.
+
+        `"shared_linear_normalized"` (P5 scale-diagnostic ablation, default
+        OFF) divides that same projection by
+        `sqrt(t**2 + (1-t)**2 * vocab_size)` -- `t` here MUST be the physical
+        flow time actually used to build `continuous_states`
+        (`AdaptiveBlockFlow`'s `_time_reparam.tau_to_t(...)`-mapped value,
+        the same one used to construct `z_t = (1-t)*epsilon + t*one_hot(y)`),
+        never a reparameterized pre-image or an Euler step index -- passing
+        the wrong time value silently decouples the normalization from the
+        actual noise level it is meant to compensate for. At `t=1` the
+        denominator is 1 (reduces to plain `shared_linear`); at `t=0` it is
+        `sqrt(vocab_size)`. The denominator is always `>= 1` for `t` in
+        `[0, 1]` (minimized at `t=0` or `t=1` boundary trade-off, never
+        smaller than `min(1, sqrt(vocab_size))`), so this never divides by
+        zero. Computed in fp32 regardless of ambient dtype/autocast (cast
+        back to `raw`'s dtype at the end) -- plain elementwise division is
+        not one of autocast's registered ops, so leaving `t` in whatever
+        dtype it arrived in would risk silent dtype-promotion surprises;
+        doing the division explicitly in fp32 avoids that rather than
+        relying on it."""
         if self.continuous_embedding_type == "mlp":
             return self.continuous_embed(continuous_states)
-        return continuous_states @ self.vocab_embed.embedding
+        raw = continuous_states @ self.vocab_embed.embedding
+        if self.continuous_embedding_type == "shared_linear":
+            return raw
+        # "shared_linear_normalized"
+        if t is None:
+            raise ValueError(
+                "continuous_embedding_type='shared_linear_normalized' "
+                "requires `t` (the physical flow time used to build "
+                "`continuous_states`) to be passed to `_embed_continuous`."
+            )
+        t_fp32 = t.to(torch.float32)
+        denom = torch.sqrt(t_fp32**2 + (1.0 - t_fp32) ** 2 * self.vocab_size)
+        denom = denom[:, None, None] if denom.dim() == 1 else denom[:, :, None]
+        return (raw.to(torch.float32) / denom).to(raw.dtype)
 
     def forward(
         self,
@@ -203,12 +242,12 @@ class ContinuousDIT(DIT):
     ) -> CausalLMOutputWithPast:
         del kwargs  # No KV-cache / legacy-signature kwargs are supported here.
 
-        clean_embed = self.vocab_embed(input_ids)
-        active_embed = self._embed_continuous(continuous_states)
-        x = torch.where(active_mask[..., None], active_embed, clean_embed)
-
         if t is None:
             raise ValueError("ContinuousDIT.forward requires `t` (flow time).")
+        clean_embed = self.vocab_embed(input_ids)
+        active_embed = self._embed_continuous(continuous_states, t)
+        x = torch.where(active_mask[..., None], active_embed, clean_embed)
+
         if t.dim() == 2:
             # Per-position flow time (e.g. independent per-block noise levels):
             # (B, L) -> flatten through the scalar-time embedder -> (B, L, cond_dim).
