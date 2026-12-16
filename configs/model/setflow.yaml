@@ -1,0 +1,21 @@
+defaults:
+  - base@_here_
+  - _self_
+
+_target_: src.denoiser.setflow.SetFlow
+config:
+  _target_: src.denoiser.setflow.SetFlowConfig
+  length: 128
+  attn_backend: sdpa
+  train_on_context: false
+  keep_clean_bos: true
+  ordering_horizon: 128
+  desired_window: 4
+  max_window: 8
+  order_grid_steps: 128
+  training_set_size: 1
+  flow_time_schedule: flm_decoding_error
+  flow_time_conditioning: tau
+  planner: ranked_first_hitting_grid
+  num_flow_steps: 16
+  gaussian_logit_residual: false

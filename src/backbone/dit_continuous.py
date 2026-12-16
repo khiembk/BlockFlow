@@ -229,6 +229,48 @@ class ContinuousDIT(DIT):
         denom = denom[:, None, None] if denom.dim() == 1 else denom[:, :, None]
         return (raw.to(torch.float32) / denom).to(raw.dtype)
 
+    def run_mixed_hidden(
+        self,
+        inputs_embeds: torch.FloatTensor,
+        position_ids: torch.LongTensor,
+        network_time: torch.FloatTensor,
+        attention_mask: Optional[torch.FloatTensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """SetFlow (BlockFlow P9 Sec 4.3) entry point: runs the transformer
+        body on PRECOMPUTED embeddings (the dual-copy clean+noisy concat, or
+        the clean-context+candidate concat at generation time) instead of
+        looking up/projecting token ids internally the way `forward` does.
+
+        `network_time` is one time value PER POSITION, not per example
+        (clean positions get u=1, each noisy/candidate position gets its own
+        independently-sampled FLM progress u_j) -- `DDiTBlock`/
+        `DDiTFinalLayer` already support this via their `c.dim() == 3`
+        per-position-conditioning branch, so no change to those classes is
+        needed. `attention_mask` must already be the final additive float
+        mask (see `Denoiser._preprocess_attention_mask`), not a raw boolean
+        keep matrix -- this mirrors `forward`'s own contract (it also expects
+        a pre-processed `attention_mask`), so the bool->float conversion
+        happens once at the denoiser level, not per call here.
+        """
+        if not self.adaLN:
+            raise ValueError("run_mixed_hidden requires adaln=true for time conditioning.")
+        batch_size, seq_len = network_time.shape
+        t_cond = F.silu(self.sigma_map(network_time.reshape(-1))).reshape(
+            batch_size, seq_len, -1
+        )
+        rotary_cos_sin = self.rotary_emb(position_ids)
+        x = inputs_embeds
+        for i in range(len(self.blocks)):
+            x = self.blocks[i](
+                x,
+                rotary_cos_sin,
+                c=t_cond,
+                causal=False,
+                mask=attention_mask,
+                use_cache=False,
+            )
+        return x, t_cond
+
     def forward(
         self,
         input_ids: torch.LongTensor,
