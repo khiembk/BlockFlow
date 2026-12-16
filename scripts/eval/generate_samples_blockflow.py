@@ -205,34 +205,40 @@ def max_prob_at_commit_positions(
     return probs.max(dim=-1).values.detach().cpu().tolist()
 
 
-def generated_text_entropy(samples: list[str]) -> dict:
-    """Shannon entropy (nats) of the pooled WORD-frequency distribution
-    across a batch of generated text samples -- lexical diversity of the
-    actual output TEXT, not to be confused with `entropy_at_commit_positions`
-    above (the model's own predictive confidence at the moment it committed
-    each token, teacher-independent but still a property of `p_theta`, not
-    of the final decoded string). A model can be very confident at commit
-    time (low `entropy_at_commit_positions`) while still producing lexically
-    diverse text, or vice versa -- these are different quantities and both
-    are reported, never conflated.
+def generated_text_entropy(samples: list[str], tokenizer) -> dict:
+    """Shannon entropy (nats) of generated TEXT -- NOT to be confused with
+    `entropy_at_commit_positions` above (the model's own predictive
+    confidence at the moment it committed each token, a property of
+    `p_theta`, not of the final decoded string). A model can be very
+    confident at commit time (low `entropy_at_commit_positions`) while still
+    producing lexically diverse text, or vice versa.
 
-    Computed over whitespace-split words pooled across ALL samples (not
-    per-sample then averaged), so it reflects diversity across the whole
-    generated corpus, including repeated words both within and across
-    samples. Returns 0.0 for an empty/all-empty sample list."""
-    words: list[str] = []
+    Matches this project's own established convention
+    (`CorrFlow/src/baselines/gpt2_owt/eval_genppl_entropy.py`), NOT a
+    from-scratch invention: entropy is computed PER SAMPLE, over that
+    sample's own token-COUNT distribution (via the model's own tokenizer,
+    `add_special_tokens=False`), then averaged across samples -- not pooled
+    across the whole corpus. This is deliberately a different quantity from
+    corpus-wide lexical diversity: a single sample that repeats one token
+    over and over gets entropy ~0 for THAT sample regardless of how varied
+    the rest of the corpus is, so this metric is sensitive to intra-sample
+    repetition/looping specifically, which a pooled corpus-level statistic
+    can mask (e.g. 50 diverse samples and 50 degenerate single-token loops
+    can still look lexically rich in aggregate)."""
+    entropies: list[float] = []
     for text in samples:
-        words.extend(text.split())
-    if not words:
-        return {"text_entropy_nats": 0.0, "num_words": 0, "num_distinct_words": 0}
-    counts = Counter(words)
-    total = len(words)
-    probs = [count / total for count in counts.values()]
-    entropy = -sum(p * math.log(p) for p in probs)
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        if not ids:
+            continue
+        counts = Counter(ids)
+        total = len(ids)
+        probs = [count / total for count in counts.values()]
+        entropies.append(-sum(p * math.log(p) for p in probs))
+    if not entropies:
+        return {"mean_text_entropy_nats": 0.0, "num_samples_scored": 0}
     return {
-        "text_entropy_nats": entropy,
-        "num_words": total,
-        "num_distinct_words": len(counts),
+        "mean_text_entropy_nats": sum(entropies) / len(entropies),
+        "num_samples_scored": len(entropies),
     }
 
 
@@ -447,7 +453,7 @@ def main():
     # Lexical diversity of the generated TEXT itself -- distinct from
     # entropy_at_commit_positions below (the model's own predictive
     # confidence), see generated_text_entropy's docstring.
-    metadata["generated_text_entropy"] = generated_text_entropy(samples)
+    metadata["generated_text_entropy"] = generated_text_entropy(samples, tokenizer)
 
     output_path = Path(args.output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)

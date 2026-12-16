@@ -155,31 +155,51 @@ def test_entropy_at_commit_positions_empty_when_no_active():
     assert entropy_at_commit_positions(p_theta, active_mask, commit_size=2) == []
 
 
-def test_generated_text_entropy_uniform_over_distinct_words_gives_log_n():
-    """N distinct words, each appearing equally often, pooled across however
-    many samples -> entropy of a uniform distribution over N outcomes =
-    log(N) nats. Confirms this is genuinely a word-FREQUENCY entropy, not
-    something keyed off sample count or sequence length."""
-    samples = ["a b c d", "a b c d"]  # a,b,c,d each appear exactly twice
-    result = generated_text_entropy(samples)
-    assert math.isclose(result["text_entropy_nats"], math.log(4), abs_tol=1e-9)
-    assert result["num_words"] == 8
-    assert result["num_distinct_words"] == 4
+class _FakeTokenizer:
+    """Deterministic whitespace tokenizer for testing `generated_text_entropy`
+    without requiring a real HF tokenizer download/cache -- each unique
+    whitespace-split word stands in for a token id (Counter works fine over
+    strings, this only exercises the entropy formula / per-sample-averaging
+    logic, not real subword tokenization semantics)."""
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": text.split()}
 
 
-def test_generated_text_entropy_single_repeated_word_is_zero():
-    """Degenerate/looping output (the same word over and over) must report
-    zero text entropy -- this is the "repetition" failure mode the metric is
-    meant to catch, distinct from the model's own commit-time confidence."""
-    samples = ["loop loop loop", "loop loop"]
-    result = generated_text_entropy(samples)
-    assert result["text_entropy_nats"] == 0.0
-    assert result["num_distinct_words"] == 1
+def test_generated_text_entropy_is_per_sample_then_averaged_not_pooled():
+    """Matches this project's established convention
+    (CorrFlow/src/baselines/gpt2_owt/eval_genppl_entropy.py): entropy over
+    EACH sample's own token-count distribution, THEN averaged across
+    samples -- NOT pooled into one corpus-wide distribution. Sample 1 is
+    uniform over 4 distinct tokens (entropy = log(4)); sample 2 is a single
+    repeated token (entropy = 0). The pooled-corpus answer would be neither
+    of these -- confirms the per-sample-then-average semantics directly."""
+    samples = ["a b c d", "x x x x"]
+    result = generated_text_entropy(samples, _FakeTokenizer())
+    expected_mean = (math.log(4) + 0.0) / 2
+    assert math.isclose(
+        result["mean_text_entropy_nats"], expected_mean, abs_tol=1e-9
+    )
+    assert result["num_samples_scored"] == 2
+
+
+def test_generated_text_entropy_single_repeated_token_is_zero():
+    """Degenerate/looping output (the same token over and over within a
+    sample) must report zero entropy for that sample -- this is exactly the
+    intra-sample repetition failure mode the per-sample convention is meant
+    to catch, which a pooled corpus-wide statistic can mask."""
+    samples = ["loop loop loop loop"]
+    result = generated_text_entropy(samples, _FakeTokenizer())
+    assert result["mean_text_entropy_nats"] == 0.0
 
 
 def test_generated_text_entropy_empty_samples_returns_zero_not_a_crash():
-    assert generated_text_entropy([])["text_entropy_nats"] == 0.0
-    assert generated_text_entropy(["", "   "])["text_entropy_nats"] == 0.0
+    assert generated_text_entropy([], _FakeTokenizer())["mean_text_entropy_nats"] == 0.0
+    assert (
+        generated_text_entropy(["", "   "], _FakeTokenizer())["mean_text_entropy_nats"]
+        == 0.0
+    )
+    assert generated_text_entropy(["", "   "], _FakeTokenizer())["num_samples_scored"] == 0
 
 
 def test_generated_text_entropy_distinct_from_model_confidence_entropy():
@@ -194,6 +214,6 @@ def test_generated_text_entropy_distinct_from_model_confidence_entropy():
     commit_entropies = entropy_at_commit_positions(p_theta, active_mask, commit_size=2)
     assert all(math.isclose(e, 0.0, abs_tol=1e-6) for e in commit_entropies)
 
-    diverse_samples = ["the quick fox", "a lazy dog", "another sentence here"]
-    text_result = generated_text_entropy(diverse_samples)
-    assert text_result["text_entropy_nats"] > 1.0
+    diverse_samples = ["the quick fox jumps high", "a lazy dog sleeps long"]
+    text_result = generated_text_entropy(diverse_samples, _FakeTokenizer())
+    assert text_result["mean_text_entropy_nats"] > 1.0
