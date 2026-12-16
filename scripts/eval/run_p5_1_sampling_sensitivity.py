@@ -50,7 +50,7 @@ def run_one_setting(tokenizer, device, num_flow_steps: int, work_dir: Path) -> d
     import time
 
     t0 = time.time()
-    samples, elapsed, entropies, max_probs = generate_samples(
+    samples, elapsed, entropies, max_probs, _token_diversity = generate_samples(
         model=model,
         tokenizer=tokenizer,
         num_samples=NUM_SAMPLES,

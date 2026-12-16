@@ -662,6 +662,7 @@ class AdaptiveBlockFlow(Denoiser):
         batch_size: int = 1,
         device: Optional[str] = None,
         history: Optional[list] = None,
+        stop_on_eos: bool = True,
         **kwargs: Any,
     ):
         del kwargs
@@ -721,7 +722,7 @@ class AdaptiveBlockFlow(Denoiser):
                 # Testing/debugging hook (spec correctness test: commit immutability).
                 history.append((commit_positions.detach().clone(), sequence.detach().clone()))
 
-            if self.eos_token_id is not None:
+            if stop_on_eos and self.eos_token_id is not None:
                 committed_ids = sequence[0, commit_positions]
                 eos_hits = (committed_ids == self.eos_token_id).nonzero(as_tuple=True)[0]
                 if eos_hits.numel() > 0:

@@ -21,6 +21,7 @@ from pathlib import Path
 import torch
 from transformers import AutoTokenizer
 
+from scripts.eval.token_diversity import token_diversity_diagnostics
 from src.denoiser.blockflow import AdaptiveBlockFlow, AdaptiveBlockFlowConfig
 
 LM1B_BACKBONE_CONFIG = {
@@ -283,7 +284,8 @@ def generate_samples(
     partial_output_path: str | None = None,
     capture_entropy_at_commit: bool = False,
     do_sample: bool = False,
-) -> tuple[list[str], float, list[float], list[float]]:
+    fixed_length: bool = False,
+) -> tuple[list[str], float, list[float], list[float], dict]:
     """Unconditional generation: seeds every sample from a single BOS token,
     matching this repo's own established convention in
     `scripts/eval/uncond_gen_ppl.py` (`input_ids =
@@ -305,13 +307,42 @@ def generate_samples(
     each round's final `p_theta` at exactly the positions `generate` commits
     that round. Returns a flat list of per-committed-position entropy values
     across every sample (NOT teacher-forced entropy -- see
-    `entropy_at_commit_positions`)."""
+    `entropy_at_commit_positions`).
+
+    `fixed_length=False` (default, "native" mode): `model.generate(...)` is
+    called with its own default `stop_on_eos=True` -- EOS-triggered early
+    stopping is preserved exactly as before this flag existed (P8 audit:
+    "Keep default EOS stopping for variable-length tasks"). `fixed_length=
+    True`: passes `stop_on_eos=False`, so every attempt runs the full
+    `max_new_tokens` budget regardless of EOS appearing mid-generation --
+    every raw sequence is exactly `1 + max_new_tokens` tokens, no padding or
+    forced replacement needed (the commit loop keeps committing blocks
+    until the budget is filled either way).
+
+    Unlike before, EMPTY decoded strings are no longer silently dropped
+    from the returned `samples` list without a trace -- `samples` still
+    only contains non-empty decoded text (for compatibility with the
+    existing gen_ppl/MAUVE scoring pipeline, which expects a flat list of
+    scoreable strings), but every attempt's raw generated ids, decode
+    length, and `token_diversity_diagnostics` (see
+    `scripts/eval/token_diversity.py`) are recorded in the returned
+    aggregate `diagnostics` dict regardless of whether that attempt's text
+    was empty -- so `num_attempted != len(samples)` is now visible and
+    explained rather than hidden."""
     samples = []
     all_entropies: list[float] = []
     all_max_probs: list[float] = []
+    per_attempt_views: list[dict] = []
+    num_empty_decoded = 0
+    num_early_eos_stops = 0
+    num_eos_anywhere_in_continuation = 0
     start = time.time()
     bos_id = model.bos_token_id
     assert bos_id is not None, "model.bos_token_id is not set -- cannot seed generation"
+    special_ids = set(getattr(tokenizer, "all_special_ids", None) or [])
+    if model.eos_token_id is not None:
+        special_ids.add(model.eos_token_id)
+    special_ids.add(bos_id)
 
     original_solve_flow_round = model._solve_flow_round
 
@@ -340,12 +371,34 @@ def generate_samples(
                 max_new_tokens=max_new_tokens,
                 num_flow_steps=num_flow_steps,
                 do_sample=do_sample,
+                stop_on_eos=not fixed_length,
             )
+            raw_full_ids = sequence[0].tolist()
             text = tokenizer.decode(
-                sequence[0].tolist(), skip_special_tokens=skip_special_tokens
+                raw_full_ids, skip_special_tokens=skip_special_tokens
             )
             if text.strip():
                 samples.append(text)
+            else:
+                num_empty_decoded += 1
+            if len(raw_full_ids) < 1 + max_new_tokens:
+                num_early_eos_stops += 1
+            if (
+                model.eos_token_id is not None
+                and model.eos_token_id in raw_full_ids[1:]
+            ):
+                num_eos_anywhere_in_continuation += 1
+            decoded_retokenized_ids = tokenizer(text, add_special_tokens=False)[
+                "input_ids"
+            ]
+            per_attempt_views.append(
+                token_diversity_diagnostics(
+                    raw_full_ids=raw_full_ids,
+                    seed_len=1,
+                    special_ids=special_ids,
+                    decoded_retokenized_ids=decoded_retokenized_ids,
+                )
+            )
             if (
                 partial_output_path is not None
                 and (i + 1) % checkpoint_every == 0
@@ -364,7 +417,75 @@ def generate_samples(
         model._solve_flow_round = original_solve_flow_round
 
     total_elapsed = time.time() - start
-    return samples, total_elapsed, all_entropies, all_max_probs
+
+    def _mean(key_path):
+        vals = [v["views"][key_path]["length"] for v in per_attempt_views]
+        return sum(vals) / len(vals) if vals else 0.0
+
+    def _mean_entropy(key_path):
+        vals = [v["views"][key_path]["entropy_nats"] for v in per_attempt_views]
+        return sum(vals) / len(vals) if vals else 0.0
+
+    def _mean_deficit(key_path):
+        vals = [v["views"][key_path]["deficit_nats"] for v in per_attempt_views]
+        return sum(vals) / len(vals) if vals else 0.0
+
+    diagnostics = {
+        "fixed_length_mode": fixed_length,
+        "num_attempted": num_samples,
+        "num_samples_nonempty": len(samples),
+        "num_empty_decoded": num_empty_decoded,
+        "num_early_eos_stops": num_early_eos_stops,
+        "num_eos_anywhere_in_continuation": num_eos_anywhere_in_continuation,
+        "target_length_completion_fraction": (
+            sum(
+                1
+                for v in per_attempt_views
+                if v["views"]["raw_full_sequence"]["length"] == 1 + max_new_tokens
+            )
+            / len(per_attempt_views)
+            if per_attempt_views
+            else 0.0
+        ),
+        "mean_special_id_fraction_in_continuation": (
+            sum(v["special_id_fraction_in_continuation"] for v in per_attempt_views)
+            / len(per_attempt_views)
+            if per_attempt_views
+            else 0.0
+        ),
+        "mean_repeated_unigram_fraction_raw": (
+            sum(v["repeated_unigram_fraction"] for v in per_attempt_views)
+            / len(per_attempt_views)
+            if per_attempt_views
+            else 0.0
+        ),
+        "mean_repeated_bigram_fraction_raw": (
+            sum(v["repeated_bigram_fraction"] for v in per_attempt_views)
+            / len(per_attempt_views)
+            if per_attempt_views
+            else 0.0
+        ),
+        "mean_repeated_4gram_fraction_raw": (
+            sum(v["repeated_4gram_fraction"] for v in per_attempt_views)
+            / len(per_attempt_views)
+            if per_attempt_views
+            else 0.0
+        ),
+        "views": {
+            view_name: {
+                "mean_length": _mean(view_name),
+                "mean_entropy_nats": _mean_entropy(view_name),
+                "mean_deficit_nats": _mean_deficit(view_name),
+            }
+            for view_name in (
+                "raw_full_sequence",
+                "raw_continuation_only",
+                "continuation_no_special_ids",
+                "decoded_retokenized_text",
+            )
+        },
+    }
+    return samples, total_elapsed, all_entropies, all_max_probs, diagnostics
 
 
 def main():
@@ -421,6 +542,20 @@ def main():
             "comparable entropy, so it is now the default."
         ),
     )
+    parser.add_argument(
+        "--fixed-length",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "P8 audit: False (default, 'native' mode) preserves default "
+            "EOS-triggered early stopping exactly as before this flag "
+            "existed. True ('fixed128' mode) passes stop_on_eos=False to "
+            "generate(), so every attempt runs the full --max-new-tokens "
+            "budget regardless of EOS -- used to separate 'low entropy "
+            "because sequences are short due to early EOS stopping' from "
+            "'low entropy even at full length' as two distinct hypotheses."
+        ),
+    )
     args = parser.parse_args()
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
@@ -461,7 +596,7 @@ def main():
     )
 
     partial_output_path = str(Path(args.output_path).with_suffix(".partial.json"))
-    samples, elapsed, entropies, max_probs = generate_samples(
+    samples, elapsed, entropies, max_probs, token_diversity = generate_samples(
         model=model,
         tokenizer=tokenizer,
         num_samples=args.num_samples,
@@ -473,10 +608,13 @@ def main():
         partial_output_path=partial_output_path,
         capture_entropy_at_commit=args.capture_entropy_at_commit,
         do_sample=args.do_sample,
+        fixed_length=args.fixed_length,
     )
     metadata["num_samples_generated"] = len(samples)
     metadata["generation_wall_clock_seconds"] = elapsed
     metadata["seconds_per_sample"] = elapsed / max(1, args.num_samples)
+    metadata["fixed_length_mode"] = args.fixed_length
+    metadata["token_diversity_diagnostics"] = token_diversity
     # Lexical diversity of the generated TEXT itself -- distinct from
     # entropy_at_commit_positions below (the model's own predictive
     # confidence), see generated_text_entropy's docstring.

@@ -82,7 +82,7 @@ def run_one_setting(
     )
     model.flow_scope = flow_scope
 
-    samples, elapsed, entropies, max_probs = generate_samples(
+    samples, elapsed, entropies, max_probs, _token_diversity = generate_samples(
         model=model,
         tokenizer=tokenizer,
         num_samples=NUM_SAMPLES,

@@ -1,0 +1,68 @@
+{
+  "checkpoint_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/blockflow_best_sharedlinear_100k/checkpoints/ep2-ba120000-rank0.pt",
+  "checkpoint_mtime": 1797417129.610266,
+  "batch": null,
+  "missing_keys": [],
+  "unexpected_keys": [],
+  "flow_scope": "next_block_only",
+  "commit_size": 16,
+  "hidden_size": 256,
+  "num_layers": 8,
+  "n_heads": 8,
+  "gaussian_logit_residual": false,
+  "evidence_scale": 1.0,
+  "evidence_max_coeff": 50.0,
+  "continuous_embedding_type": "shared_linear",
+  "num_flow_steps": 16,
+  "max_new_tokens": 127,
+  "base_seed": 1234,
+  "do_sample": false,
+  "num_samples_requested": 100,
+  "num_samples_generated": 100,
+  "generation_wall_clock_seconds": 49.23559284210205,
+  "seconds_per_sample": 0.4923559284210205,
+  "fixed_length_mode": false,
+  "token_diversity_diagnostics": {
+    "fixed_length_mode": false,
+    "num_attempted": 100,
+    "num_samples_nonempty": 100,
+    "num_empty_decoded": 0,
+    "num_early_eos_stops": 99,
+    "num_eos_anywhere_in_continuation": 100,
+    "target_length_completion_fraction": 0.01,
+    "mean_special_id_fraction_in_continuation": 0.04197423746930827,
+    "mean_repeated_unigram_fraction_raw": 0.12296835841588351,
+    "mean_repeated_bigram_fraction_raw": 0.009267155244362843,
+    "mean_repeated_4gram_fraction_raw": 0.0,
+    "views": {
+      "raw_full_sequence": {
+        "mean_length": 32.98,
+        "mean_entropy_nats": 3.086684802777101,
+        "mean_deficit_nats": 0.25432595605774366
+      },
+      "raw_continuation_only": {
+        "mean_length": 31.98,
+        "mean_entropy_nats": 3.095313726821432,
+        "mean_deficit_nats": 0.2047471093103261
+      },
+      "continuation_no_special_ids": {
+        "mean_length": 30.98,
+        "mean_entropy_nats": 3.0459405587147796,
+        "mean_deficit_nats": 0.2110419924831583
+      },
+      "decoded_retokenized_text": {
+        "mean_length": 31.26,
+        "mean_entropy_nats": 3.0622183118775634,
+        "mean_deficit_nats": 0.2129445398074261
+      }
+    }
+  },
+  "generated_text_entropy": {
+    "mean_sample_entropy_nats": 3.0622184824943544,
+    "num_samples_scored": 100
+  },
+  "seq_rep_4": {
+    "mean_seq_rep_4": 0.0,
+    "num_samples_scored": 100
+  }
+}
