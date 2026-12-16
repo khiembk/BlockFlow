@@ -12,6 +12,7 @@ import torch
 
 from scripts.eval.generate_samples_blockflow import (
     entropy_at_commit_positions,
+    generated_text_entropy,
     load_composer_checkpoint_into_model,
     strip_composer_model_prefix,
 )
@@ -152,3 +153,47 @@ def test_entropy_at_commit_positions_empty_when_no_active():
     p_theta = torch.rand(1, 3, 5).softmax(dim=-1)
     active_mask = torch.zeros(1, 3, dtype=torch.bool)
     assert entropy_at_commit_positions(p_theta, active_mask, commit_size=2) == []
+
+
+def test_generated_text_entropy_uniform_over_distinct_words_gives_log_n():
+    """N distinct words, each appearing equally often, pooled across however
+    many samples -> entropy of a uniform distribution over N outcomes =
+    log(N) nats. Confirms this is genuinely a word-FREQUENCY entropy, not
+    something keyed off sample count or sequence length."""
+    samples = ["a b c d", "a b c d"]  # a,b,c,d each appear exactly twice
+    result = generated_text_entropy(samples)
+    assert math.isclose(result["text_entropy_nats"], math.log(4), abs_tol=1e-9)
+    assert result["num_words"] == 8
+    assert result["num_distinct_words"] == 4
+
+
+def test_generated_text_entropy_single_repeated_word_is_zero():
+    """Degenerate/looping output (the same word over and over) must report
+    zero text entropy -- this is the "repetition" failure mode the metric is
+    meant to catch, distinct from the model's own commit-time confidence."""
+    samples = ["loop loop loop", "loop loop"]
+    result = generated_text_entropy(samples)
+    assert result["text_entropy_nats"] == 0.0
+    assert result["num_distinct_words"] == 1
+
+
+def test_generated_text_entropy_empty_samples_returns_zero_not_a_crash():
+    assert generated_text_entropy([])["text_entropy_nats"] == 0.0
+    assert generated_text_entropy(["", "   "])["text_entropy_nats"] == 0.0
+
+
+def test_generated_text_entropy_distinct_from_model_confidence_entropy():
+    """Sanity-check the two entropy notions are independent: a model can be
+    maximally confident at commit time (entropy_at_commit_positions == 0)
+    while still producing lexically diverse text (nonzero text entropy)."""
+    vocab_size = 4
+    active_mask = torch.tensor([[True, True]])
+    one_hot_a = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    one_hot_b = torch.tensor([0.0, 1.0, 0.0, 0.0])
+    p_theta = torch.stack([one_hot_a, one_hot_b]).unsqueeze(0)
+    commit_entropies = entropy_at_commit_positions(p_theta, active_mask, commit_size=2)
+    assert all(math.isclose(e, 0.0, abs_tol=1e-6) for e in commit_entropies)
+
+    diverse_samples = ["the quick fox", "a lazy dog", "another sentence here"]
+    text_result = generated_text_entropy(diverse_samples)
+    assert text_result["text_entropy_nats"] > 1.0
