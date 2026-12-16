@@ -155,87 +155,38 @@ def test_entropy_at_commit_positions_empty_when_no_active():
     assert entropy_at_commit_positions(p_theta, active_mask, commit_size=2) == []
 
 
-class _FakeTokenizer:
-    """Deterministic whitespace tokenizer for testing `generated_text_entropy`
-    without requiring a real HF tokenizer download/cache -- each unique
-    whitespace-split word stands in for a token id (Counter works fine over
-    strings, this only exercises the entropy formula / per-sample-averaging
-    logic, not real subword tokenization semantics)."""
-
-    def __call__(self, text, add_special_tokens=False):
-        return {"input_ids": text.split()}
-
-
-def test_generated_text_entropy_is_per_sample_then_averaged_not_pooled():
-    """Matches this project's established convention
-    (CorrFlow/src/baselines/gpt2_owt/eval_genppl_entropy.py): entropy over
-    EACH sample's own token-count distribution, THEN averaged across
-    samples -- NOT pooled into one corpus-wide distribution. Sample 1 is
-    uniform over 4 distinct tokens (entropy = log(4)); sample 2 is a single
-    repeated token (entropy = 0). The pooled-corpus answer would be neither
-    of these -- confirms the per-sample-then-average semantics directly."""
-    samples = ["a b c d", "x x x x"]
-    result = generated_text_entropy(samples, _FakeTokenizer())
-    expected_mean = (math.log(4) + 0.0) / 2
-    assert math.isclose(
-        result["mean_text_entropy_nats"], expected_mean, abs_tol=1e-9
-    )
-    assert result["num_samples_scored"] == 2
+def test_generated_text_entropy_ent1_uniform_words_pooled_gives_log2_n():
+    """Ent-1 (Zhang et al. 2018, https://arxiv.org/abs/1809.05972): entropy
+    (bits, log base 2) of the unigram distribution POOLED across the whole
+    generated corpus, not per-sample. Four distinct words, each appearing
+    equally often across the pooled samples, give the entropy of a uniform
+    distribution over 4 outcomes = log2(4) = 2 bits."""
+    samples = ["a b c d", "a b c d"]  # a,b,c,d each appear exactly twice, pooled
+    result = generated_text_entropy(samples)
+    assert math.isclose(result["ent_1_bits"], math.log2(4), abs_tol=1e-9)
+    assert result["num_words"] == 8
+    assert result["num_distinct_words"] == 4
 
 
-def test_generated_text_entropy_single_repeated_token_is_zero():
-    """Degenerate/looping output (the same token over and over within a
-    sample) must report zero entropy for that sample -- this is exactly the
-    intra-sample repetition failure mode the per-sample convention is meant
-    to catch, which a pooled corpus-wide statistic can mask. The normalized
-    ratio must also be 0 (not 1.0 or undefined) -- a repeated-token sample
-    has achieved none of its length-based entropy ceiling."""
-    samples = ["loop loop loop loop"]
-    result = generated_text_entropy(samples, _FakeTokenizer())
-    assert result["mean_text_entropy_nats"] == 0.0
-    assert result["mean_text_entropy_normalized"] == 0.0
+def test_generated_text_entropy_ent1_single_repeated_word_is_zero():
+    """Degenerate/looping output (the same word over and over across the
+    whole pooled corpus) must report zero entropy -- the metric's
+    repetition-detection floor."""
+    samples = ["loop loop loop", "loop loop"]
+    result = generated_text_entropy(samples)
+    assert result["ent_1_bits"] == 0.0
+    assert result["num_distinct_words"] == 1
 
 
-def test_generated_text_entropy_normalized_is_length_invariant_fair_comparison():
-    """The raw nats number is NOT comparable across settings with different
-    average generated lengths (a shorter-generating setting has a lower
-    entropy ceiling, log(length), purely mechanically). The NORMALIZED ratio
-    (entropy / log(length)) fixes this: two samples of very different length
-    that are BOTH fully non-repetitive (every token distinct) must both
-    score a normalized ratio of 1.0, even though their raw nats differ
-    substantially -- this is the fair, length-invariant comparison metric."""
-    short_fully_diverse = "a b c d"  # 4 distinct tokens, length 4
-    long_fully_diverse = "a b c d e f g h i j"  # 10 distinct tokens, length 10
-    result = generated_text_entropy(
-        [short_fully_diverse, long_fully_diverse], _FakeTokenizer()
-    )
-    # Raw nats clearly differ (log(4) != log(10)) -- normalized ratio is 1.0
-    # for both, so the mean normalized ratio is exactly 1.0.
-    assert math.isclose(result["mean_text_entropy_normalized"], 1.0, abs_tol=1e-9)
-    assert not math.isclose(math.log(4), math.log(10), abs_tol=1e-3)
-
-
-def test_generated_text_entropy_length_one_sample_is_perfect_ratio_not_undefined():
-    """A single-token sample has a trivial ceiling (log(1)=0, nothing to
-    repeat) -- must report ratio 1.0, not crash on a 0/0 division."""
-    result = generated_text_entropy(["onlyoneword"], _FakeTokenizer())
-    assert result["mean_text_entropy_normalized"] == 1.0
-
-
-def test_generated_text_entropy_empty_samples_returns_zero_not_a_crash():
-    assert generated_text_entropy([], _FakeTokenizer())["mean_text_entropy_nats"] == 0.0
-    assert (
-        generated_text_entropy(["", "   "], _FakeTokenizer())["mean_text_entropy_nats"]
-        == 0.0
-    )
-    assert generated_text_entropy(["", "   "], _FakeTokenizer())["num_samples_scored"] == 0
+def test_generated_text_entropy_ent1_empty_samples_returns_zero_not_a_crash():
+    assert generated_text_entropy([])["ent_1_bits"] == 0.0
+    assert generated_text_entropy(["", "   "])["ent_1_bits"] == 0.0
 
 
 def test_generated_text_entropy_distinct_from_model_confidence_entropy():
     """Sanity-check the two entropy notions are independent: a model can be
     maximally confident at commit time (entropy_at_commit_positions == 0)
-    while still producing lexically diverse text (nonzero text entropy)."""
-    vocab_size = 4
+    while still producing lexically diverse text (nonzero Ent-1)."""
     active_mask = torch.tensor([[True, True]])
     one_hot_a = torch.tensor([1.0, 0.0, 0.0, 0.0])
     one_hot_b = torch.tensor([0.0, 1.0, 0.0, 0.0])
@@ -244,5 +195,5 @@ def test_generated_text_entropy_distinct_from_model_confidence_entropy():
     assert all(math.isclose(e, 0.0, abs_tol=1e-6) for e in commit_entropies)
 
     diverse_samples = ["the quick fox jumps high", "a lazy dog sleeps long"]
-    text_result = generated_text_entropy(diverse_samples, _FakeTokenizer())
-    assert text_result["mean_text_entropy_nats"] > 1.0
+    text_result = generated_text_entropy(diverse_samples)
+    assert text_result["ent_1_bits"] > 1.0

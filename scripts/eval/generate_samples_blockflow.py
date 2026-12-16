@@ -205,64 +205,35 @@ def max_prob_at_commit_positions(
     return probs.max(dim=-1).values.detach().cpu().tolist()
 
 
-def generated_text_entropy(samples: list[str], tokenizer) -> dict:
-    """Shannon entropy (nats) of generated TEXT -- NOT to be confused with
-    `entropy_at_commit_positions` above (the model's own predictive
-    confidence at the moment it committed each token, a property of
-    `p_theta`, not of the final decoded string). A model can be very
-    confident at commit time (low `entropy_at_commit_positions`) while still
-    producing lexically diverse text, or vice versa.
+def generated_text_entropy(samples: list[str]) -> dict:
+    """Ent-1: unigram entropy (bits, log base 2) of generated text, pooled
+    across the WHOLE generated corpus -- the standard, citable diversity
+    metric "Ent-n" from Zhang et al. 2018, "Generating Informative and
+    Diverse Conversational Responses via Adversarial Information
+    Maximization" (NeurIPS 2018, https://arxiv.org/abs/1809.05972), widely
+    used in dialogue/text generation evaluation. Computed over
+    whitespace-split words (matching that paper's word-level convention),
+    pooled across all samples, NOT per-sample -- this is the ONLY entropy
+    metric this file reports for generated text; do not add a per-sample or
+    length-normalized variant without a citable reference for it.
 
-    Matches this project's own established convention
-    (`CorrFlow/src/baselines/gpt2_owt/eval_genppl_entropy.py`), NOT a
-    from-scratch invention: entropy is computed PER SAMPLE, over that
-    sample's own token-COUNT distribution (via the model's own tokenizer,
-    `add_special_tokens=False`), then averaged across samples -- not pooled
-    across the whole corpus. This is deliberately a different quantity from
-    corpus-wide lexical diversity: a single sample that repeats one token
-    over and over gets entropy ~0 for THAT sample regardless of how varied
-    the rest of the corpus is, so this metric is sensitive to intra-sample
-    repetition/looping specifically, which a pooled corpus-level statistic
-    can mask (e.g. 50 diverse samples and 50 degenerate single-token loops
-    can still look lexically rich in aggregate)."""
-    entropies: list[float] = []
-    normalized_ratios: list[float] = []
-    lengths: list[int] = []
+    NOT to be confused with `entropy_at_commit_positions` above (the
+    model's own predictive confidence at the moment it committed each
+    token, a property of `p_theta`, not of the final decoded string)."""
+    words: list[str] = []
     for text in samples:
-        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
-        total = len(ids)
-        if total == 0:
-            continue
-        counts = Counter(ids)
-        probs = [count / total for count in counts.values()]
-        entropy = -sum(p * math.log(p) for p in probs)
-        entropies.append(entropy)
-        lengths.append(total)
-        # Raw per-sample entropy is bounded above by log(total) (achieved
-        # only if every token in the sample is distinct) -- comparing raw
-        # entropy across settings with different average generated lengths
-        # is therefore unfair (a shorter-generating model/setting gets a
-        # lower ceiling mechanically, independent of actual repetition).
-        # Normalizing by that sample's own ceiling gives a length-invariant
-        # score in [0, 1] that is still sensitive to real intra-sample
-        # repetition (a repeated-token sample scores near 0 regardless of
-        # length) -- this is the fair, cross-setting-comparable number.
-        # A length-1 sample has a trivial ceiling of log(1)=0 with no
-        # possibility of repetition (only one token exists) -- defined as a
-        # perfect ratio of 1.0 rather than an undefined 0/0.
-        normalized_ratios.append(entropy / math.log(total) if total > 1 else 1.0)
-    if not entropies:
-        return {
-            "mean_text_entropy_nats": 0.0,
-            "mean_text_entropy_normalized": 0.0,
-            "mean_generated_length_tokens": 0.0,
-            "num_samples_scored": 0,
-        }
+        words.extend(text.split())
+    if not words:
+        return {"ent_1_bits": 0.0, "num_words": 0, "num_distinct_words": 0}
+    counts = Counter(words)
+    total = len(words)
+    entropy = -sum(
+        (count / total) * math.log2(count / total) for count in counts.values()
+    )
     return {
-        "mean_text_entropy_nats": sum(entropies) / len(entropies),
-        "mean_text_entropy_normalized": sum(normalized_ratios) / len(normalized_ratios),
-        "mean_generated_length_tokens": sum(lengths) / len(lengths),
-        "num_samples_scored": len(entropies),
+        "ent_1_bits": entropy,
+        "num_words": total,
+        "num_distinct_words": len(counts),
     }
 
 
@@ -477,7 +448,7 @@ def main():
     # Lexical diversity of the generated TEXT itself -- distinct from
     # entropy_at_commit_positions below (the model's own predictive
     # confidence), see generated_text_entropy's docstring.
-    metadata["generated_text_entropy"] = generated_text_entropy(samples, tokenizer)
+    metadata["generated_text_entropy"] = generated_text_entropy(samples)
 
     output_path = Path(args.output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
