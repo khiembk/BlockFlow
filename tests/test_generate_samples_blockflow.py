@@ -187,10 +187,39 @@ def test_generated_text_entropy_single_repeated_token_is_zero():
     """Degenerate/looping output (the same token over and over within a
     sample) must report zero entropy for that sample -- this is exactly the
     intra-sample repetition failure mode the per-sample convention is meant
-    to catch, which a pooled corpus-wide statistic can mask."""
+    to catch, which a pooled corpus-wide statistic can mask. The normalized
+    ratio must also be 0 (not 1.0 or undefined) -- a repeated-token sample
+    has achieved none of its length-based entropy ceiling."""
     samples = ["loop loop loop loop"]
     result = generated_text_entropy(samples, _FakeTokenizer())
     assert result["mean_text_entropy_nats"] == 0.0
+    assert result["mean_text_entropy_normalized"] == 0.0
+
+
+def test_generated_text_entropy_normalized_is_length_invariant_fair_comparison():
+    """The raw nats number is NOT comparable across settings with different
+    average generated lengths (a shorter-generating setting has a lower
+    entropy ceiling, log(length), purely mechanically). The NORMALIZED ratio
+    (entropy / log(length)) fixes this: two samples of very different length
+    that are BOTH fully non-repetitive (every token distinct) must both
+    score a normalized ratio of 1.0, even though their raw nats differ
+    substantially -- this is the fair, length-invariant comparison metric."""
+    short_fully_diverse = "a b c d"  # 4 distinct tokens, length 4
+    long_fully_diverse = "a b c d e f g h i j"  # 10 distinct tokens, length 10
+    result = generated_text_entropy(
+        [short_fully_diverse, long_fully_diverse], _FakeTokenizer()
+    )
+    # Raw nats clearly differ (log(4) != log(10)) -- normalized ratio is 1.0
+    # for both, so the mean normalized ratio is exactly 1.0.
+    assert math.isclose(result["mean_text_entropy_normalized"], 1.0, abs_tol=1e-9)
+    assert not math.isclose(math.log(4), math.log(10), abs_tol=1e-3)
+
+
+def test_generated_text_entropy_length_one_sample_is_perfect_ratio_not_undefined():
+    """A single-token sample has a trivial ceiling (log(1)=0, nothing to
+    repeat) -- must report ratio 1.0, not crash on a 0/0 division."""
+    result = generated_text_entropy(["onlyoneword"], _FakeTokenizer())
+    assert result["mean_text_entropy_normalized"] == 1.0
 
 
 def test_generated_text_entropy_empty_samples_returns_zero_not_a_crash():

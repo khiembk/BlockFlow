@@ -226,18 +226,42 @@ def generated_text_entropy(samples: list[str], tokenizer) -> dict:
     can mask (e.g. 50 diverse samples and 50 degenerate single-token loops
     can still look lexically rich in aggregate)."""
     entropies: list[float] = []
+    normalized_ratios: list[float] = []
+    lengths: list[int] = []
     for text in samples:
         ids = tokenizer(text, add_special_tokens=False)["input_ids"]
-        if not ids:
+        total = len(ids)
+        if total == 0:
             continue
         counts = Counter(ids)
-        total = len(ids)
         probs = [count / total for count in counts.values()]
-        entropies.append(-sum(p * math.log(p) for p in probs))
+        entropy = -sum(p * math.log(p) for p in probs)
+        entropies.append(entropy)
+        lengths.append(total)
+        # Raw per-sample entropy is bounded above by log(total) (achieved
+        # only if every token in the sample is distinct) -- comparing raw
+        # entropy across settings with different average generated lengths
+        # is therefore unfair (a shorter-generating model/setting gets a
+        # lower ceiling mechanically, independent of actual repetition).
+        # Normalizing by that sample's own ceiling gives a length-invariant
+        # score in [0, 1] that is still sensitive to real intra-sample
+        # repetition (a repeated-token sample scores near 0 regardless of
+        # length) -- this is the fair, cross-setting-comparable number.
+        # A length-1 sample has a trivial ceiling of log(1)=0 with no
+        # possibility of repetition (only one token exists) -- defined as a
+        # perfect ratio of 1.0 rather than an undefined 0/0.
+        normalized_ratios.append(entropy / math.log(total) if total > 1 else 1.0)
     if not entropies:
-        return {"mean_text_entropy_nats": 0.0, "num_samples_scored": 0}
+        return {
+            "mean_text_entropy_nats": 0.0,
+            "mean_text_entropy_normalized": 0.0,
+            "mean_generated_length_tokens": 0.0,
+            "num_samples_scored": 0,
+        }
     return {
         "mean_text_entropy_nats": sum(entropies) / len(entropies),
+        "mean_text_entropy_normalized": sum(normalized_ratios) / len(normalized_ratios),
+        "mean_generated_length_tokens": sum(lengths) / len(lengths),
         "num_samples_scored": len(entropies),
     }
 
