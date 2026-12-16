@@ -8,6 +8,7 @@ flags -- see Sec 7 gate 7's explicit complaint about the older
 """
 import argparse
 import json
+import multiprocessing as mp
 import time
 from pathlib import Path
 
@@ -71,6 +72,41 @@ def load_setflow_checkpoint(
     return model, metadata
 
 
+def _generate_one(
+    model: SetFlow,
+    tokenizer,
+    seed: int,
+    planner: str,
+    num_flow_steps: int,
+    device: torch.device,
+) -> dict:
+    seq = model.generate(
+        batch_size=1,
+        device=str(device),
+        base_seed=seed,
+        schedule_seed=seed + 10_000_000,  # kept distinct from candidate RNG
+        planner=planner,
+        num_flow_steps=num_flow_steps,
+        return_dict_in_generate=True,
+    )
+    raw_ids = seq.sequences[0].tolist()
+    continuation_ids = raw_ids[1:]
+    text = tokenizer.decode(continuation_ids, skip_special_tokens=True)
+    diagnostics = token_diversity_diagnostics(
+        raw_full_ids=raw_ids,
+        seed_len=1,
+        special_ids={tokenizer.cls_token_id, tokenizer.sep_token_id, tokenizer.pad_token_id},
+    )
+    return {
+        "seed": seed,
+        "raw_full_ids": raw_ids,
+        "decoded_text": text,
+        "nfe": seq.nfe,
+        "num_rounds": seq.num_rounds,
+        "diagnostics": diagnostics,
+    }
+
+
 def generate_samples_setflow(
     model: SetFlow,
     tokenizer,
@@ -83,39 +119,89 @@ def generate_samples_setflow(
     """Returns `(per_attempt_records, elapsed_seconds)`. Each record carries
     the FULL raw 128-id canvas (incl. BOS), the decoded text, nfe, and
     reveal-order info -- raw ids are retained for every attempt (even empty
-    decodes), per the audit's own standard (don't discard per-sample raw ids)."""
+    decodes), per the audit's own standard (don't discard per-sample raw ids).
+    Single-process, sequential -- `SetFlow.generate` only supports
+    `batch_size=1` (Sec 6.2's single-sample contract), so this is the
+    correctness-reference path; see `generate_samples_setflow_parallel` for
+    a faster multi-process version that fans independent single-sample
+    `generate()` calls out across one GPU's spare capacity."""
     records = []
     t0 = time.time()
     for i in range(num_samples):
         seed = base_seed + i
-        seq = model.generate(
-            batch_size=1,
-            device=str(device),
-            base_seed=seed,
-            schedule_seed=seed + 10_000_000,  # kept distinct from candidate RNG
-            planner=planner,
-            num_flow_steps=num_flow_steps,
-            return_dict_in_generate=True,
-        )
-        raw_ids = seq.sequences[0].tolist()
-        continuation_ids = raw_ids[1:]
-        text = tokenizer.decode(continuation_ids, skip_special_tokens=True)
-        diagnostics = token_diversity_diagnostics(
-            raw_full_ids=raw_ids,
-            seed_len=1,
-            special_ids={tokenizer.cls_token_id, tokenizer.sep_token_id, tokenizer.pad_token_id},
-        )
         records.append(
-            {
-                "seed": seed,
-                "raw_full_ids": raw_ids,
-                "decoded_text": text,
-                "nfe": seq.nfe,
-                "num_rounds": seq.num_rounds,
-                "diagnostics": diagnostics,
-            }
+            _generate_one(model, tokenizer, seed, planner, num_flow_steps, device)
         )
     elapsed = time.time() - t0
+    return records, elapsed
+
+
+def _worker_generate_shard(args: tuple) -> list[dict]:
+    (
+        checkpoint_path,
+        config_path,
+        tokenizer_name,
+        seeds,
+        planner,
+        num_flow_steps,
+        device_str,
+    ) = args
+    device = torch.device(device_str)
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+    model, _ = load_setflow_checkpoint(checkpoint_path, config_path, tokenizer, device)
+    return [
+        _generate_one(model, tokenizer, seed, planner, num_flow_steps, device)
+        for seed in seeds
+    ]
+
+
+def generate_samples_setflow_parallel(
+    checkpoint_path: str,
+    config_path: str,
+    tokenizer_name: str,
+    num_samples: int,
+    base_seed: int,
+    planner: str,
+    num_flow_steps: int,
+    device_str: str,
+    num_workers: int,
+) -> tuple[list[dict], float]:
+    """Same output contract as `generate_samples_setflow`, but runs
+    `num_workers` independent processes concurrently on the SAME GPU, each
+    loading its own copy of the (tiny, ~24M-param) model and generating a
+    disjoint shard of the seeds. `SetFlow.generate` is single-sample-only by
+    design (Sec 6.2), so this parallelizes ACROSS samples, not within one --
+    legitimate given how much GPU memory/compute one copy of this model
+    leaves idle (a single `generate()` call uses well under 1GB; a 30-80GB
+    GPU can host many concurrent copies). Results are returned in seed
+    order regardless of which worker produced them, so output is identical
+    to the sequential path up to RNG (each seed's own generation is
+    unaffected by how the work was sharded)."""
+    seeds = [base_seed + i for i in range(num_samples)]
+    num_workers = max(1, min(num_workers, len(seeds)))
+    shards = [seeds[i::num_workers] for i in range(num_workers)]
+    shards = [s for s in shards if s]
+    t0 = time.time()
+    ctx = mp.get_context("spawn")
+    with ctx.Pool(len(shards)) as pool:
+        shard_results = pool.map(
+            _worker_generate_shard,
+            [
+                (
+                    checkpoint_path,
+                    config_path,
+                    tokenizer_name,
+                    shard,
+                    planner,
+                    num_flow_steps,
+                    device_str,
+                )
+                for shard in shards
+            ],
+        )
+    elapsed = time.time() - t0
+    records = [r for shard in shard_results for r in shard]
+    records.sort(key=lambda r: r["seed"])
     return records, elapsed
 
 
@@ -135,23 +221,47 @@ def main():
     )
     parser.add_argument("--tokenizer", default="bert-base-uncased")
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument(
+        "--num-workers", type=int, default=1,
+        help="Run this many independent generation processes concurrently on "
+        "the same GPU (SetFlow.generate is single-sample-only, so this "
+        "parallelizes ACROSS samples, not within one). 1 = sequential "
+        "reference path, unchanged.",
+    )
     args = parser.parse_args()
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
-    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
-    model, metadata = load_setflow_checkpoint(
-        args.checkpoint_path, args.config_path, tokenizer, device
-    )
 
-    records, elapsed = generate_samples_setflow(
-        model,
-        tokenizer,
-        num_samples=args.num_samples,
-        base_seed=args.base_seed,
-        planner=args.planner,
-        num_flow_steps=args.num_flow_steps,
-        device=device,
-    )
+    if args.num_workers > 1:
+        records, elapsed = generate_samples_setflow_parallel(
+            checkpoint_path=args.checkpoint_path,
+            config_path=args.config_path,
+            tokenizer_name=args.tokenizer,
+            num_samples=args.num_samples,
+            base_seed=args.base_seed,
+            planner=args.planner,
+            num_flow_steps=args.num_flow_steps,
+            device_str=str(device),
+            num_workers=args.num_workers,
+        )
+        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
+        _, metadata = load_setflow_checkpoint(
+            args.checkpoint_path, args.config_path, tokenizer, device
+        )
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
+        model, metadata = load_setflow_checkpoint(
+            args.checkpoint_path, args.config_path, tokenizer, device
+        )
+        records, elapsed = generate_samples_setflow(
+            model,
+            tokenizer,
+            num_samples=args.num_samples,
+            base_seed=args.base_seed,
+            planner=args.planner,
+            num_flow_steps=args.num_flow_steps,
+            device=device,
+        )
 
     samples = [r["decoded_text"] for r in records]
     num_empty = sum(1 for s in samples if not s.strip())

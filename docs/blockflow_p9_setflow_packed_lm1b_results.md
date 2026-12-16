@@ -201,9 +201,28 @@ each milestone's checkpoint is saved and scored. Results land under
 `results/p9/step_00XXXXX/` (per-milestone `samples.json`/`ppl.json`) and
 `results/p9/manifest.json` (aggregate).
 
+**Generation speedup:** `SetFlow.generate` is single-sample-only by design
+(Sec 6.2), so the 150-sample eval was initially a ~55-minute-per-milestone
+serial bottleneck on GPU 0's otherwise-idle capacity. Added
+`generate_samples_setflow_parallel`/`--num-workers` (fans independent
+`generate()` calls across N processes on the same GPU, each loading its own
+copy of the ~24M-param model -- no change to the generation algorithm
+itself, purely a wall-clock optimization) and wired `--num-workers 12`
+through the watcher. Measured on the real ba10000 checkpoint: 150 samples,
+mean 1363.3 NFE/sample (almost exactly the spec's own independent
+simulation estimate of ~1362), **747.8s wall clock** with 12 parallel
+workers vs. the ~55min/~3300s serial estimate -- about 4.4x faster. Two
+real bugs were caught and fixed getting here: the watcher's subprocess
+launch used the bare string `"python"` (resolved to the wrong environment
+outside the conda env, `ModuleNotFoundError: No module named 'hydra'`) --
+fixed to `sys.executable`; a stale completed/failed manifest entry can make
+a liveness check return instantly on OLD data if it isn't also compared
+against the file's mtime -- this bit the live monitoring exactly once, not
+the eval pipeline itself.
+
 | step | GenPPL | raw entropy | decoded entropy/length | repeat-1/2/4 | special-id frac | NFE | wall clock | train CE |
 |---|---|---|---|---|---|---|---|---|
-| 10000 | -- | -- | -- | -- | -- | -- | -- | -- |
+| 10000 | 147.23 | 3.429 (ratio 0.707) | -- | 0.646/0.092/0.0008 | 0.002 | 1363.3 | 747.8s (150 samples, 12 parallel workers) | internal held-out Loss 8.32 / Perplexity 4102 |
 | 20000 | -- | -- | -- | -- | -- | -- | -- | -- |
 | 30000 | -- | -- | -- | -- | -- | -- | -- | -- |
 | 40000 | -- | -- | -- | -- | -- | -- | -- | -- |

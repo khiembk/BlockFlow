@@ -8,6 +8,7 @@ generic (non-BlockFlow-specific) checkpoint-discovery/manifest helpers from
 """
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -34,6 +35,7 @@ def evaluate_checkpoint(
     base_seed: int,
     num_flow_steps: int,
     planner: str,
+    num_workers: int = 1,
 ) -> dict:
     eval_dir = run_dir / "eval" / f"step_{batch:07d}"
     eval_dir.mkdir(parents=True, exist_ok=True)
@@ -53,7 +55,7 @@ def evaluate_checkpoint(
     samples_path = eval_dir / "samples.json"
     gen_log = eval_dir / "generate.log"
     gen_cmd = [
-        "python",
+        sys.executable,
         str(REPO_ROOT / "scripts" / "eval" / "generate_samples_setflow.py"),
         "--checkpoint-path",
         str(checkpoint_path),
@@ -69,6 +71,8 @@ def evaluate_checkpoint(
         str(num_flow_steps),
         "--planner",
         planner,
+        "--num-workers",
+        str(num_workers),
     ]
     gen_rc, gen_log_tail = run_subprocess(gen_cmd, gen_log)
 
@@ -87,7 +91,7 @@ def evaluate_checkpoint(
     ppl_path = eval_dir / "ppl.json"
     ppl_log = eval_dir / "gen_ppl.log"
     ppl_cmd = [
-        "python",
+        sys.executable,
         str(REPO_ROOT / "scripts" / "eval" / "compute_gen_ppl.py"),
         "--samples-path",
         str(samples_path),
@@ -119,6 +123,11 @@ def main():
     parser.add_argument("--base-seed", type=int, default=1234)
     parser.add_argument("--num-flow-steps", type=int, default=16)
     parser.add_argument("--planner", default="ranked_first_hitting_grid")
+    parser.add_argument(
+        "--num-workers", type=int, default=1,
+        help="Generation workers run concurrently on the eval GPU (see "
+        "generate_samples_setflow.generate_samples_setflow_parallel).",
+    )
     parser.add_argument("--poll-interval-seconds", type=float, default=60.0)
     parser.add_argument(
         "--once", action="store_true",
@@ -161,6 +170,7 @@ def main():
                 base_seed=args.base_seed,
                 num_flow_steps=args.num_flow_steps,
                 planner=args.planner,
+                num_workers=args.num_workers,
             )
             manifest["results"] = [
                 r for r in manifest["results"] if r["batch"] != batch
