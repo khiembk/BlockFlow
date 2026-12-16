@@ -15,9 +15,7 @@ unexpected state-dict keys.
 """
 import argparse
 import json
-import math
 import time
-from collections import Counter
 from pathlib import Path
 
 import torch
@@ -205,35 +203,36 @@ def max_prob_at_commit_positions(
     return probs.max(dim=-1).values.detach().cpu().tolist()
 
 
-def generated_text_entropy(samples: list[str]) -> dict:
-    """Ent-1: unigram entropy (bits, log base 2) of generated text, pooled
-    across the WHOLE generated corpus -- the standard, citable diversity
-    metric "Ent-n" from Zhang et al. 2018, "Generating Informative and
-    Diverse Conversational Responses via Adversarial Information
-    Maximization" (NeurIPS 2018, https://arxiv.org/abs/1809.05972), widely
-    used in dialogue/text generation evaluation. Computed over
-    whitespace-split words (matching that paper's word-level convention),
-    pooled across all samples, NOT per-sample -- this is the ONLY entropy
-    metric this file reports for generated text; do not add a per-sample or
-    length-normalized variant without a citable reference for it.
+def generated_text_entropy(samples: list[str], tokenizer) -> dict:
+    """Matches this project's actual reference implementation EXACTLY:
+    `flm/metrics.py:306-312`'s `record_entropy` (the FLM paper this whole
+    BlockFlow project is built on and compared against) and CorrFlow's
+    `eval_genppl_entropy.py` independently agree on this same convention --
+    per-sample entropy (nats, natural log) of that sample's own
+    token-count distribution (`torch.unique` counts, `torch.special.entr`
+    summed), averaged across samples via a mean -- NOT pooled across the
+    whole corpus, and NOT normalized by sequence length. This deliberately
+    replaced an earlier pooled-corpus-in-bits implementation ("Ent-n", Zhang
+    et al. 2018) that, while a real literature metric, is not what this
+    project's own actual reference codebases use -- do not reintroduce it.
 
     NOT to be confused with `entropy_at_commit_positions` above (the
     model's own predictive confidence at the moment it committed each
     token, a property of `p_theta`, not of the final decoded string)."""
-    words: list[str] = []
+    entropies: list[float] = []
     for text in samples:
-        words.extend(text.split())
-    if not words:
-        return {"ent_1_bits": 0.0, "num_words": 0, "num_distinct_words": 0}
-    counts = Counter(words)
-    total = len(words)
-    entropy = -sum(
-        (count / total) * math.log2(count / total) for count in counts.values()
-    )
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        if not ids:
+            continue
+        ids_t = torch.tensor(ids)
+        _, counts = torch.unique(ids_t, return_counts=True, sorted=False)
+        entropy = torch.special.entr(counts.float() / counts.sum()).sum().item()
+        entropies.append(entropy)
+    if not entropies:
+        return {"mean_sample_entropy_nats": 0.0, "num_samples_scored": 0}
     return {
-        "ent_1_bits": entropy,
-        "num_words": total,
-        "num_distinct_words": len(counts),
+        "mean_sample_entropy_nats": sum(entropies) / len(entropies),
+        "num_samples_scored": len(entropies),
     }
 
 
@@ -448,7 +447,7 @@ def main():
     # Lexical diversity of the generated TEXT itself -- distinct from
     # entropy_at_commit_positions below (the model's own predictive
     # confidence), see generated_text_entropy's docstring.
-    metadata["generated_text_entropy"] = generated_text_entropy(samples)
+    metadata["generated_text_entropy"] = generated_text_entropy(samples, tokenizer)
 
     output_path = Path(args.output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)

@@ -155,38 +155,59 @@ def test_entropy_at_commit_positions_empty_when_no_active():
     assert entropy_at_commit_positions(p_theta, active_mask, commit_size=2) == []
 
 
-def test_generated_text_entropy_ent1_uniform_words_pooled_gives_log2_n():
-    """Ent-1 (Zhang et al. 2018, https://arxiv.org/abs/1809.05972): entropy
-    (bits, log base 2) of the unigram distribution POOLED across the whole
-    generated corpus, not per-sample. Four distinct words, each appearing
-    equally often across the pooled samples, give the entropy of a uniform
-    distribution over 4 outcomes = log2(4) = 2 bits."""
-    samples = ["a b c d", "a b c d"]  # a,b,c,d each appear exactly twice, pooled
-    result = generated_text_entropy(samples)
-    assert math.isclose(result["ent_1_bits"], math.log2(4), abs_tol=1e-9)
-    assert result["num_words"] == 8
-    assert result["num_distinct_words"] == 4
+class _FakeTokenizer:
+    """Deterministic whitespace tokenizer for testing `generated_text_entropy`
+    without requiring a real HF tokenizer download/cache -- each unique
+    whitespace-split word maps to a stable integer id (first-seen order)."""
+
+    def __call__(self, text, add_special_tokens=False):
+        vocab: dict[str, int] = {}
+        ids = []
+        for word in text.split():
+            if word not in vocab:
+                vocab[word] = len(vocab)
+            ids.append(vocab[word])
+        return {"input_ids": ids}
 
 
-def test_generated_text_entropy_ent1_single_repeated_word_is_zero():
-    """Degenerate/looping output (the same word over and over across the
-    whole pooled corpus) must report zero entropy -- the metric's
-    repetition-detection floor."""
-    samples = ["loop loop loop", "loop loop"]
-    result = generated_text_entropy(samples)
-    assert result["ent_1_bits"] == 0.0
-    assert result["num_distinct_words"] == 1
+def test_generated_text_entropy_matches_flm_record_entropy_formula():
+    """Matches `flm/metrics.py:306-312`'s `record_entropy` and CorrFlow's
+    `eval_genppl_entropy.py` exactly: per-sample entropy (nats, natural log)
+    via torch.unique counts + torch.special.entr, averaged across samples --
+    NOT pooled across the corpus. Sample 1 is uniform over 4 distinct
+    tokens (entropy = ln(4)); sample 2 is a single repeated token
+    (entropy = 0). The mean of the two is the expected result -- the pooled
+    answer would be neither of these."""
+    samples = ["a b c d", "x x x x"]
+    result = generated_text_entropy(samples, _FakeTokenizer())
+    expected_mean = (math.log(4) + 0.0) / 2
+    assert math.isclose(
+        result["mean_sample_entropy_nats"], expected_mean, abs_tol=1e-6
+    )
+    assert result["num_samples_scored"] == 2
 
 
-def test_generated_text_entropy_ent1_empty_samples_returns_zero_not_a_crash():
-    assert generated_text_entropy([])["ent_1_bits"] == 0.0
-    assert generated_text_entropy(["", "   "])["ent_1_bits"] == 0.0
+def test_generated_text_entropy_single_repeated_token_is_zero():
+    """Degenerate/looping output (the same token over and over within a
+    sample) must report zero entropy for that sample."""
+    samples = ["loop loop loop loop"]
+    result = generated_text_entropy(samples, _FakeTokenizer())
+    assert result["mean_sample_entropy_nats"] == 0.0
+
+
+def test_generated_text_entropy_empty_samples_returns_zero_not_a_crash():
+    assert generated_text_entropy([], _FakeTokenizer())["mean_sample_entropy_nats"] == 0.0
+    assert (
+        generated_text_entropy(["", "   "], _FakeTokenizer())["mean_sample_entropy_nats"]
+        == 0.0
+    )
+    assert generated_text_entropy(["", "   "], _FakeTokenizer())["num_samples_scored"] == 0
 
 
 def test_generated_text_entropy_distinct_from_model_confidence_entropy():
     """Sanity-check the two entropy notions are independent: a model can be
     maximally confident at commit time (entropy_at_commit_positions == 0)
-    while still producing lexically diverse text (nonzero Ent-1)."""
+    while still producing lexically diverse text (nonzero sample entropy)."""
     active_mask = torch.tensor([[True, True]])
     one_hot_a = torch.tensor([1.0, 0.0, 0.0, 0.0])
     one_hot_b = torch.tensor([0.0, 1.0, 0.0, 0.0])
@@ -195,5 +216,5 @@ def test_generated_text_entropy_distinct_from_model_confidence_entropy():
     assert all(math.isclose(e, 0.0, abs_tol=1e-6) for e in commit_entropies)
 
     diverse_samples = ["the quick fox jumps high", "a lazy dog sleeps long"]
-    text_result = generated_text_entropy(diverse_samples)
-    assert text_result["ent_1_bits"] > 1.0
+    text_result = generated_text_entropy(diverse_samples, _FakeTokenizer())
+    assert text_result["mean_sample_entropy_nats"] > 1.0
