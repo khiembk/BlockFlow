@@ -14,6 +14,7 @@ from scripts.eval.generate_samples_blockflow import (
     entropy_at_commit_positions,
     generated_text_entropy,
     load_composer_checkpoint_into_model,
+    seq_rep_4,
     strip_composer_model_prefix,
 )
 from src.denoiser.blockflow import AdaptiveBlockFlow, AdaptiveBlockFlowConfig
@@ -218,3 +219,47 @@ def test_generated_text_entropy_distinct_from_model_confidence_entropy():
     diverse_samples = ["the quick fox jumps high", "a lazy dog sleeps long"]
     text_result = generated_text_entropy(diverse_samples, _FakeTokenizer())
     assert text_result["mean_sample_entropy_nats"] > 1.0
+
+
+def test_seq_rep_4_no_repeated_4grams_is_zero():
+    """A fully non-repetitive sample (every 4-gram distinct) must score
+    seq-rep-4 = 0.0 -- Welleck et al. 2020's "no repetition" floor."""
+    samples = ["a b c d e f g h"]  # 5 distinct 4-grams, no duplicates
+    result = seq_rep_4(samples, _FakeTokenizer())
+    assert result["mean_seq_rep_4"] == 0.0
+    assert result["num_samples_scored"] == 1
+
+
+def test_seq_rep_4_fully_looping_sample_approaches_one():
+    """A sample that's just one token repeated has only ONE distinct 4-gram
+    (all-same-token) out of many total 4-grams -- seq-rep-4 close to 1.0,
+    matching the paper's "near-total repetition" regime."""
+    samples = ["loop loop loop loop loop loop loop loop loop loop"]
+    result = seq_rep_4(samples, _FakeTokenizer())
+    # 10 tokens -> 7 four-grams, all identical (loop,loop,loop,loop) -> 1
+    # unique out of 7 -> seq-rep-4 = 1 - 1/7
+    assert math.isclose(result["mean_seq_rep_4"], 1 - 1 / 7, abs_tol=1e-9)
+
+
+def test_seq_rep_4_known_partial_repetition_value():
+    """Hand-computed partial-repetition case: 'a b a b a b a b' (8 tokens)
+    has 5 four-grams: (a,b,a,b), (b,a,b,a), (a,b,a,b), (b,a,b,a), (a,b,a,b)
+    -- 2 distinct out of 5 -> seq-rep-4 = 1 - 2/5 = 0.6."""
+    samples = ["a b a b a b a b"]
+    result = seq_rep_4(samples, _FakeTokenizer())
+    assert math.isclose(result["mean_seq_rep_4"], 0.6, abs_tol=1e-9)
+
+
+def test_seq_rep_4_short_samples_excluded_not_scored_as_zero():
+    """Samples under 4 tokens have no 4-grams at all -- must be EXCLUDED
+    from the mean (not silently scored 0.0, which would be an unearned
+    "no repetition" result for a sequence too short to repeat anything)."""
+    samples = ["a b c", "x"]  # both under 4 tokens
+    result = seq_rep_4(samples, _FakeTokenizer())
+    assert result["num_samples_scored"] == 0
+    assert result["mean_seq_rep_4"] == 0.0
+
+    mixed = ["a b c", "a b c d e f g h"]  # one short, one scoreable (rep=0)
+    result = seq_rep_4(mixed, _FakeTokenizer())
+    assert result["num_samples_scored"] == 1
+    assert result["mean_seq_rep_4"] == 0.0

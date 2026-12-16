@@ -203,6 +203,39 @@ def max_prob_at_commit_positions(
     return probs.max(dim=-1).values.detach().cpu().tolist()
 
 
+def seq_rep_4(samples: list[str], tokenizer) -> dict:
+    """seq-rep-4 (Welleck et al. 2020, "Neural Text Degeneration with
+    Unlikelihood Training", ICLR 2020, https://arxiv.org/abs/1908.04319),
+    built specifically for the UNCONDITIONAL/open-ended generation setting
+    this model is evaluated under (unconditional generation from a single
+    BOS token, matching that paper's own task). Per sample:
+    `seq-rep-4 = 1.0 - |unique 4-grams| / |total 4-grams|` -- the fraction
+    of a sample's own 4-grams that are DUPLICATES of an earlier 4-gram in
+    that same sample (0.0 = no repeated 4-grams at all, 1.0 would mean every
+    4-gram is a repeat of some earlier one). Computed over the model's own
+    tokenizer, `add_special_tokens=False`, matching `generated_text_entropy`
+    above. The paper reports mean seq-rep-4 across generated samples (e.g.
+    greedy decoding on GPT-2-scale models: ~0.442, vs. human text: ~0.006)
+    -- this function returns that same per-sample-then-averaged mean.
+
+    Samples with fewer than 4 tokens have no 4-grams to repeat and are
+    excluded from the mean (not scored as 0.0, which would be an unearned
+    "no repetition" result for a sequence too short to repeat anything)."""
+    rates: list[float] = []
+    for text in samples:
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        if len(ids) < 4:
+            continue
+        four_grams = [tuple(ids[i : i + 4]) for i in range(len(ids) - 3)]
+        rates.append(1.0 - len(set(four_grams)) / len(four_grams))
+    if not rates:
+        return {"mean_seq_rep_4": 0.0, "num_samples_scored": 0}
+    return {
+        "mean_seq_rep_4": sum(rates) / len(rates),
+        "num_samples_scored": len(rates),
+    }
+
+
 def generated_text_entropy(samples: list[str], tokenizer) -> dict:
     """Matches this project's actual reference implementation EXACTLY:
     `flm/metrics.py:306-312`'s `record_entropy` (the FLM paper this whole
@@ -448,6 +481,7 @@ def main():
     # entropy_at_commit_positions below (the model's own predictive
     # confidence), see generated_text_entropy's docstring.
     metadata["generated_text_entropy"] = generated_text_entropy(samples, tokenizer)
+    metadata["seq_rep_4"] = seq_rep_4(samples, tokenizer)
 
     output_path = Path(args.output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
