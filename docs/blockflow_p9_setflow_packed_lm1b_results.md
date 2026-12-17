@@ -220,18 +220,28 @@ a liveness check return instantly on OLD data if it isn't also compared
 against the file's mtime -- this bit the live monitoring exactly once, not
 the eval pipeline itself.
 
-| step | GenPPL | raw entropy | decoded entropy/length | repeat-1/2/4 | special-id frac | NFE | wall clock | train CE |
-|---|---|---|---|---|---|---|---|---|
-| 10000 | 147.23 | 3.429 (ratio 0.707) | -- | 0.646/0.092/0.0008 | 0.002 | 1363.3 | 747.8s (150 samples, 12 parallel workers) | internal held-out Loss 8.32 / Perplexity 4102 |
-| 20000 | -- | -- | -- | -- | -- | -- | -- | -- |
-| 30000 | -- | -- | -- | -- | -- | -- | -- | -- |
-| 40000 | -- | -- | -- | -- | -- | -- | -- | -- |
-| 50000 | -- | -- | -- | -- | -- | -- | -- | -- |
-| 60000 | -- | -- | -- | -- | -- | -- | -- | -- |
-| 70000 | -- | -- | -- | -- | -- | -- | -- | -- |
-| 80000 | -- | -- | -- | -- | -- | -- | -- | -- |
-| 90000 | -- | -- | -- | -- | -- | -- | -- | -- |
-| 100000 | -- | -- | -- | -- | -- | -- | -- | -- |
+**MAUVE** (added after the fact, Sec 9's own caveat applies -- N=150 is a
+screening signal, not a precise ranking criterion): computed with
+`scripts/eval/robust_mauve_bootstrap.py` against a dedicated packed-LM1B
+reference (`scripts/eval/build_lm1b_mauve_reference.py`, 150 held-out packed
+rows x 5 bootstrap subsets, `bert-base-uncased` decode with
+`skip_special_tokens=True` -- matching the generated-sample side exactly, to
+avoid `robust_mauve_bootstrap.py`'s own auto-build path's known pitfall of
+decoding BERT ids through GPT-2's vocab or leaving literal `[CLS]`/`[SEP]`
+text only on the reference side).
+
+| step | GenPPL | MAUVE (mean +/- std, 5 subsets) | raw entropy | decoded entropy/length | repeat-1/2/4 | special-id frac | NFE | wall clock | train CE |
+|---|---|---|---|---|---|---|---|---|---|
+| 10000 | 147.23 | 0.0042 +/- 0.0003 | 3.429 (ratio 0.707) | -- | 0.646/0.092/0.0008 | 0.002 | 1363.3 | 747.8s (150 samples, 12 parallel workers) | internal held-out Loss 8.32 / Perplexity 4102 |
+| 20000 | 311.71 | 0.0062 +/- 0.0010 | 3.769 (ratio 0.777) | -- | 0.474/0.114/0.012 | -- | 1363.3 | 743.7s | -- |
+| 30000 | 266.65 | 0.0430 +/- 0.0107 | 4.198 (ratio 0.865) | -- | 0.368/0.030/0.0002 | -- | 1363.3 | 745.1s | -- |
+| 40000 | 217.75 | 0.1881 +/- 0.1214 | 4.191 (ratio 0.864) | -- | 0.364/0.033/0.0002 | -- | 1363.3 | -- | -- |
+| 50000 | 194.34 | 0.2560 +/- 0.0904 | 4.203 (ratio 0.866) | -- | 0.354/0.036/0.0006 | -- | 1363.3 | 743.9s | -- |
+| 60000 | 187.66 | 0.3734 +/- 0.1103 | 4.211 (ratio 0.868) | -- | 0.347/0.036/0.0005 | -- | 1363.3 | 744.2s | -- |
+| 70000 | 189.86 | 0.5461 +/- 0.1087 | 4.211 (ratio 0.868) | -- | 0.347/0.037/0.0003 | -- | 1363.3 | 749.3s | -- |
+| 80000 | 193.31 | 0.3537 +/- 0.1057 | 4.213 (ratio 0.868) | -- | 0.344/0.037/0.0007 | -- | 1363.3 | 748.0s | -- |
+| 90000 | -- | -- | -- | -- | -- | -- | -- | -- | -- |
+| 100000 | -- | -- | -- | -- | -- | -- | -- | -- | -- |
 
 **Packed held-out human baseline (reference, already measured, Sec 3):**
 GenPPL 74.37, raw unigram entropy ~4.34 nats (ceiling log(128)=4.852).
