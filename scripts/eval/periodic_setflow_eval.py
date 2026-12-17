@@ -147,13 +147,18 @@ def main():
         help="Run one catch-up pass over currently-available checkpoints and exit "
         "(instead of polling until max_duration is fully evaluated).",
     )
+    parser.add_argument(
+        "--manifest-path",
+        default=str(REPO_ROOT / "results" / "p9" / "manifest.json"),
+        help="Independent manifest path per run (P9's default is preserved for "
+        "backward compatibility -- pass a different path for any other run, "
+        "e.g. P11's 150M scaling run, so manifests never collide).",
+    )
     args = parser.parse_args()
 
     run_dir = Path(args.run_dir)
     checkpoint_dir = run_dir / "checkpoints"
-    manifest_path = run_dir / "results_manifest.json" if False else (
-        REPO_ROOT / "results" / "p9" / "manifest.json"
-    )
+    manifest_path = Path(args.manifest_path)
     manifest = load_manifest(manifest_path)
     manifest["eval_type"] = "setflow_periodic_milestone_eval"
 
