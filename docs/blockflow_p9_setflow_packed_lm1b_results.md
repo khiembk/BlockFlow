@@ -263,21 +263,31 @@ GenPPL.
 **Euler-step sensitivity** (ba100000, same 150 seeds/base_seed=1234,
 `ranked_first_hitting_grid` planner, only `num_flow_steps` varied):
 
-| inner Euler steps | GenPPL (FLM-compatible) | GenPPL (old metric) | raw entropy (ratio) | repeat-1/2/4 |
-|---|---|---|---|---|
-| 16 (default, used for all milestone evals above) | 132.21 | 189.87 | 4.207 (0.867) | 0.346/0.038/0.0003 |
-| 32 | 124.62 | 176.79 | 4.203 (0.866) | 0.349/0.038/0.0003 |
-| 64 | 121.62 | 172.48 | 4.197 (0.865) | 0.352/0.040/0.0003 |
+| inner Euler steps | GenPPL (FLM-compatible) | GenPPL (old metric) | MAUVE (mean +/- std) | raw entropy (ratio) | repeat-1/2/4 |
+|---|---|---|---|---|---|
+| 16 (default, used for all milestone evals above) | 132.21 | 189.87 | 0.3326 +/- 0.0971 | 4.207 (0.867) | 0.346/0.038/0.0003 |
+| 32 | 124.62 | 176.79 | 0.3968 +/- 0.0973 | 4.203 (0.866) | 0.349/0.038/0.0003 |
+| 64 | 121.62 | 172.48 | 0.5731 +/- 0.1834 | 4.197 (0.865) | 0.352/0.040/0.0003 |
 
 Both GenPPL conventions improve monotonically with more inner Euler steps
 (132.2 -> 124.6 -> 121.6 FLM-compatible; 189.9 -> 176.8 -> 172.5 old
-metric), but with sharply diminishing returns (16->32 gains ~6%, 32->64
-gains only ~2.4% more) while entropy/repeat-rate diagnostics stay flat to
-within noise. 16 steps (the spec's own default) is a reasonable
+metric), with sharply diminishing returns (16->32 gains ~6%, 32->64 gains
+only ~2.4% more) while entropy/repeat-rate diagnostics stay flat to within
+noise. **MAUVE tells a more dramatic story**: 0.333 -> 0.397 -> 0.573, a
+72% relative increase from 16 to 64 steps -- but the std at 64 steps
+(0.183) is nearly double the std at 16/32 steps (~0.097), so part of that
+jump is likely sampling noise at N=150/5 subsets rather than a reliably
+large real effect (consistent with Sec 9's own standing caveat that MAUVE
+at this sample size is a screening signal, not a precise ranking). Taken
+together: more inner steps help, genuinely but modestly by the
+corpus-level-NLL measures (GenPPL, entropy), and by MAUVE's own distributional
+measure the improvement may be larger but is also measured far less
+precisely. 16 steps (the spec's own default) remains a reasonable
 cost/quality operating point for this checkpoint; doubling to 32 or 64
-does not qualitatively change the model's generation quality, only
-marginally sharpens it -- consistent with the model being parameter-
-limited (23.7M) rather than solver-limited at this training budget.
+does not qualitatively change the model's generation quality on the
+measures we can trust most, only marginally sharpens it -- consistent
+with the model being parameter-limited (23.7M) rather than solver-limited
+at this training budget.
 
 ## 7. Interpretation
 
