@@ -186,7 +186,19 @@
         "base_seed": 1234,
         "generation_wall_clock_seconds": 747.7913043498993,
         "mean_nfe": 1363.3066666666666
-      }
+      },
+      "gen_ppl_flm_compatible": 147.86000061035156,
+      "gen_ppl_flm_compatible_summary": {
+        "gen_ppl_flm_compatible": 147.86000061035156,
+        "mean_nll_flm_compatible": 4.996266088329953,
+        "num_samples_scored": 150,
+        "total_valid_tokens": 19041,
+        "eval_model_name": "gpt2-large",
+        "max_length": 128,
+        "reference_group_size": 32,
+        "scoring_batch_size": 8
+      },
+      "ppl_flm_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p9_lm1b_packed_25m_100k_seed1234/eval/step_0010000/ppl_flm.json"
     },
     {
       "batch": 20000,
@@ -373,7 +385,19 @@
         "base_seed": 1234,
         "generation_wall_clock_seconds": 743.7176549434662,
         "mean_nfe": 1363.3066666666666
-      }
+      },
+      "gen_ppl_flm_compatible": 260.0601806640625,
+      "gen_ppl_flm_compatible_summary": {
+        "gen_ppl_flm_compatible": 260.0601806640625,
+        "mean_nll_flm_compatible": 5.560913118039302,
+        "num_samples_scored": 150,
+        "total_valid_tokens": 19013,
+        "eval_model_name": "gpt2-large",
+        "max_length": 128,
+        "reference_group_size": 32,
+        "scoring_batch_size": 8
+      },
+      "ppl_flm_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p9_lm1b_packed_25m_100k_seed1234/eval/step_0020000/ppl_flm.json"
     },
     {
       "batch": 30000,
@@ -560,7 +584,19 @@
         "base_seed": 1234,
         "generation_wall_clock_seconds": 745.1137664318085,
         "mean_nfe": 1363.3066666666666
-      }
+      },
+      "gen_ppl_flm_compatible": 195.04830932617188,
+      "gen_ppl_flm_compatible_summary": {
+        "gen_ppl_flm_compatible": 195.04830932617188,
+        "mean_nll_flm_compatible": 5.273247262549212,
+        "num_samples_scored": 150,
+        "total_valid_tokens": 19050,
+        "eval_model_name": "gpt2-large",
+        "max_length": 128,
+        "reference_group_size": 32,
+        "scoring_batch_size": 8
+      },
+      "ppl_flm_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p9_lm1b_packed_25m_100k_seed1234/eval/step_0030000/ppl_flm.json"
     },
     {
       "batch": 40000,
@@ -747,7 +783,19 @@
         "base_seed": 1234,
         "generation_wall_clock_seconds": 749.5775718688965,
         "mean_nfe": 1363.3066666666666
-      }
+      },
+      "gen_ppl_flm_compatible": 157.37521362304688,
+      "gen_ppl_flm_compatible_summary": {
+        "gen_ppl_flm_compatible": 157.37521362304688,
+        "mean_nll_flm_compatible": 5.05863296628937,
+        "num_samples_scored": 150,
+        "total_valid_tokens": 19050,
+        "eval_model_name": "gpt2-large",
+        "max_length": 128,
+        "reference_group_size": 32,
+        "scoring_batch_size": 8
+      },
+      "ppl_flm_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p9_lm1b_packed_25m_100k_seed1234/eval/step_0040000/ppl_flm.json"
     },
     {
       "batch": 50000,
@@ -934,7 +982,19 @@
         "base_seed": 1234,
         "generation_wall_clock_seconds": 743.9195005893707,
         "mean_nfe": 1363.3066666666666
-      }
+      },
+      "gen_ppl_flm_compatible": 139.49461364746094,
+      "gen_ppl_flm_compatible_summary": {
+        "gen_ppl_flm_compatible": 139.49461364746094,
+        "mean_nll_flm_compatible": 4.938026062171916,
+        "num_samples_scored": 150,
+        "total_valid_tokens": 19050,
+        "eval_model_name": "gpt2-large",
+        "max_length": 128,
+        "reference_group_size": 32,
+        "scoring_batch_size": 8
+      },
+      "ppl_flm_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p9_lm1b_packed_25m_100k_seed1234/eval/step_0050000/ppl_flm.json"
     },
     {
       "batch": 60000,
@@ -1121,7 +1181,19 @@
         "base_seed": 1234,
         "generation_wall_clock_seconds": 744.1645209789276,
         "mean_nfe": 1363.3066666666666
-      }
+      },
+      "gen_ppl_flm_compatible": 138.45274353027344,
+      "gen_ppl_flm_compatible_summary": {
+        "gen_ppl_flm_compatible": 138.45274353027344,
+        "mean_nll_flm_compatible": 4.9305291635908794,
+        "num_samples_scored": 150,
+        "total_valid_tokens": 19050,
+        "eval_model_name": "gpt2-large",
+        "max_length": 128,
+        "reference_group_size": 32,
+        "scoring_batch_size": 8
+      },
+      "ppl_flm_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p9_lm1b_packed_25m_100k_seed1234/eval/step_0060000/ppl_flm.json"
     },
     {
       "batch": 70000,
@@ -1308,7 +1380,19 @@
         "base_seed": 1234,
         "generation_wall_clock_seconds": 749.3035142421722,
         "mean_nfe": 1363.3066666666666
-      }
+      },
+      "gen_ppl_flm_compatible": 137.92323303222656,
+      "gen_ppl_flm_compatible_summary": {
+        "gen_ppl_flm_compatible": 137.92323303222656,
+        "mean_nll_flm_compatible": 4.926697270751312,
+        "num_samples_scored": 150,
+        "total_valid_tokens": 19050,
+        "eval_model_name": "gpt2-large",
+        "max_length": 128,
+        "reference_group_size": 32,
+        "scoring_batch_size": 8
+      },
+      "ppl_flm_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p9_lm1b_packed_25m_100k_seed1234/eval/step_0070000/ppl_flm.json"
     },
     {
       "batch": 80000,
@@ -1495,7 +1579,19 @@
         "base_seed": 1234,
         "generation_wall_clock_seconds": 748.0185859203339,
         "mean_nfe": 1363.3066666666666
-      }
+      },
+      "gen_ppl_flm_compatible": 135.85708618164062,
+      "gen_ppl_flm_compatible_summary": {
+        "gen_ppl_flm_compatible": 135.85708618164062,
+        "mean_nll_flm_compatible": 4.911603662458001,
+        "num_samples_scored": 150,
+        "total_valid_tokens": 19048,
+        "eval_model_name": "gpt2-large",
+        "max_length": 128,
+        "reference_group_size": 32,
+        "scoring_batch_size": 8
+      },
+      "ppl_flm_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p9_lm1b_packed_25m_100k_seed1234/eval/step_0080000/ppl_flm.json"
     },
     {
       "batch": 90000,
@@ -1682,7 +1778,19 @@
         "base_seed": 1234,
         "generation_wall_clock_seconds": 837.550995349884,
         "mean_nfe": 1363.3066666666666
-      }
+      },
+      "gen_ppl_flm_compatible": 131.07655334472656,
+      "gen_ppl_flm_compatible_summary": {
+        "gen_ppl_flm_compatible": 131.07655334472656,
+        "mean_nll_flm_compatible": 4.875781352526246,
+        "num_samples_scored": 150,
+        "total_valid_tokens": 19050,
+        "eval_model_name": "gpt2-large",
+        "max_length": 128,
+        "reference_group_size": 32,
+        "scoring_batch_size": 8
+      },
+      "ppl_flm_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p9_lm1b_packed_25m_100k_seed1234/eval/step_0090000/ppl_flm.json"
     }
   ]
 }
