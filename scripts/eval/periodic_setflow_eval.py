@@ -88,17 +88,26 @@ def evaluate_checkpoint(
     if gen_rc != 0:
         return result
 
+    # P10: the FLM-compatible GenPPL (scripts/eval/compute_gen_ppl_flm.py,
+    # matching the official FLM/ELF evaluator protocol exactly) is now the
+    # ONLY/default GenPPL computed for SetFlow milestones -- the older,
+    # differently-decoded `compute_gen_ppl.py` implementation is retired
+    # from this pipeline (it remains in place for the unrelated
+    # AdaptiveBlockFlow pipeline in `periodic_real_checkpoint_eval.py`,
+    # which still depends on it).
     ppl_path = eval_dir / "ppl.json"
     ppl_log = eval_dir / "gen_ppl.log"
     ppl_cmd = [
         sys.executable,
-        str(REPO_ROOT / "scripts" / "eval" / "compute_gen_ppl.py"),
+        str(REPO_ROOT / "scripts" / "eval" / "compute_gen_ppl_flm.py"),
         "--samples-path",
         str(samples_path),
         "--output-path",
         str(ppl_path),
-        "--model-name",
+        "--eval-model-name",
         "gpt2-large",
+        "--max-length",
+        "128",
     ]
     ppl_rc, ppl_log_tail = run_subprocess(ppl_cmd, ppl_log)
     result["ppl_path"] = str(ppl_path)
@@ -106,38 +115,15 @@ def evaluate_checkpoint(
     result["gen_ppl_log_tail"] = ppl_log_tail
     result["status"] = "completed" if ppl_rc == 0 else "generated_ppl_failed"
     if ppl_path.exists():
-        result["ppl_summary"] = json.loads(ppl_path.read_text())
+        ppl_summary = json.loads(ppl_path.read_text())
+        ppl_summary["gen_ppl"] = ppl_summary.pop("gen_ppl_flm_compatible")
+        if "mean_nll_flm_compatible" in ppl_summary:
+            ppl_summary["mean_nll"] = ppl_summary.pop("mean_nll_flm_compatible")
+        result["ppl_summary"] = ppl_summary
     if samples_path.exists():
         result["samples_metadata"] = json.loads(samples_path.read_text()).get(
             "metadata"
         )
-
-    # P10: gen_ppl_flm_compatible -- additive only, never overrides the
-    # existing gen_ppl/ppl_summary fields above, and a failure here must not
-    # regress this milestone's overall "completed" status (the primary
-    # metric already succeeded).
-    ppl_flm_path = eval_dir / "ppl_flm.json"
-    ppl_flm_log = eval_dir / "gen_ppl_flm.log"
-    ppl_flm_cmd = [
-        sys.executable,
-        str(REPO_ROOT / "scripts" / "eval" / "compute_gen_ppl_flm.py"),
-        "--samples-path",
-        str(samples_path),
-        "--output-path",
-        str(ppl_flm_path),
-        "--eval-model-name",
-        "gpt2-large",
-        "--max-length",
-        "128",
-    ]
-    ppl_flm_rc, ppl_flm_log_tail = run_subprocess(ppl_flm_cmd, ppl_flm_log)
-    result["ppl_flm_path"] = str(ppl_flm_path)
-    result["gen_ppl_flm_compatible_returncode"] = ppl_flm_rc
-    result["gen_ppl_flm_compatible_log_tail"] = ppl_flm_log_tail
-    if ppl_flm_rc == 0 and ppl_flm_path.exists():
-        flm_summary = json.loads(ppl_flm_path.read_text())
-        result["gen_ppl_flm_compatible"] = flm_summary["gen_ppl_flm_compatible"]
-        result["gen_ppl_flm_compatible_summary"] = flm_summary
     return result
 
 
