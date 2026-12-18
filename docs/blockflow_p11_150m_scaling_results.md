@@ -97,7 +97,14 @@ P9's `results/p9/manifest.json`. Same 150-sample/milestone protocol, same
 seeds (1234-1383), same `ranked_first_hitting_grid` planner, same 16 inner
 Euler steps -- only model capacity changed.
 
-## 3. Results (10k through 50k so far; run in progress)
+## 3. Results through ba115000, original 100k->200k run (FLM decoding-error schedule, now superseded -- see Sec 5)
+
+All numbers below use the schedule that was the default for every milestone
+through ba115000: Euler steps placed uniformly in tau (task difficulty) and
+mapped through the FLM reparam (`time_schedule="flm_decoding_error"`). Sec 5
+found a better inference-time schedule and switched the eval default to it
+going forward -- this table is kept as the historical record of the run as
+actually executed, not retroactively changed.
 
 | step | GenPPL (FLM-compatible) | raw entropy (ratio) | repeat-4 | MAUVE (mean +/- std) | NFE | wall clock |
 |---|---|---|---|---|---|---|
@@ -110,13 +117,26 @@ Euler steps -- only model capacity changed.
 | 35000 | 175.48 | 4.364 (0.899) | 0.0004 | 0.6468 +/- 0.1082 | 1363.3 | 1869.7s |
 | 40000 | 157.99 | 4.348 (0.896) | 0.0010 | 0.7945 +/- 0.1033 | 1363.3 | 1838.5s |
 | 45000 | 150.45 | 4.346 (0.896) | 0.0002 | 0.8416 +/- 0.0662 | 1363.3 | 1830.5s |
-| **50000** | **144.26** | 4.330 (0.892) | 0.0003 | **0.8328 +/- 0.0539** | 1363.3 | 1855.8s |
+| 50000 | 144.26 | 4.330 (0.892) | 0.0003 | 0.8328 +/- 0.0539 | 1363.3 | 1855.8s |
+| 55000 | 143.88 | 4.3365 (0.8937) | 0.0000 | -- | 1363.3 | 1941.0s |
+| 60000 | 142.81 | 4.3234 (0.8910) | 0.0003 | 0.8616 +/- 0.0526 | 1363.3 | 2097.5s |
+| 65000 | 143.30 | 4.3203 (0.8904) | 0.0001 | 0.8092 +/- -- | 1363.3 | 2057.3s |
+| 70000 | 145.37 | 4.3305 (0.8925) | 0.0001 | 0.8195 +/- 0.0390 | 1363.3 | 1880.1s |
+| 75000 | 141.02 | 4.3105 (0.8884) | 0.0004 | 0.7765 +/- 0.1058 | 1363.3 | 2323.1s |
+| 80000 | 138.70 | 4.3101 (0.8883) | 0.0003 | -- | 1363.3 | 2150.5s |
+| 85000 | 139.27 | 4.3078 (0.8878) | 0.0002 | -- | 1363.3 | 2098.7s |
+| 90000 | 139.70 | 4.2943 (0.8851) | 0.0003 | -- | 1363.3 | 2240.6s |
+| 95000 | 137.92 | 4.2982 (0.8859) | 0.0002 | -- | 1363.3 | 2405.3s |
+| 100000 | 139.07 | 4.2969 (0.8856) | 0.0002 | 0.7991 +/- 0.1018 | 1363.3 | 2130.4s |
+| 105000 | 140.94 | 4.2963 (0.8855) | 0.0003 | -- | 1363.3 | 2132.3s |
+| 110000 | 139.25 | 4.3017 (0.8866) | 0.0006 | 0.8111 +/- 0.0453 | 1363.3 | 2136.9s |
+| 115000 | 139.48 | 4.2993 (0.8861) | 0.0005 | -- | 1363.3 | 2157.7s |
 
 **P9 (23.7M, 100k, final) for reference**: GenPPL 132.21, entropy 4.207
 (ratio 0.867), MAUVE 0.333 (ba100000); MAUVE peaked at 0.546 (ba70000).
 **Human baseline**: GenPPL 57.54, entropy ~4.34.
 
-### Interpretation so far (halfway through the run)
+### Interpretation
 
 A sharp, almost phase-transition-like inflection between ba25000 and
 ba40000: GenPPL falls from 930 to 158 and MAUVE jumps from 0.009 to 0.79
@@ -129,12 +149,115 @@ ba40000-45000 this model's entropy, MAUVE, and generated text already
 look qualitatively different from anything P9 produced at a comparable
 *relative* point in its own training, and MAUVE at ba40000-50000 (0.79-0.84)
 is already far above P9's best-ever value (0.546) at any point in its full
-100k run. From ba45000 to ba50000 all three metrics have slowed down
-sharply (GenPPL 150.5->144.3, entropy 4.346->4.330, MAUVE statistically
-flat at 0.83-0.84) -- consistent with the model entering the same kind of
-slow-refinement plateau P9 showed from ~ba50000 onward, just starting from
-a substantially better place. GenPPL has not yet passed P9's final 132.21
-or the task's <100 target, but the trend through 30k-50k and the
-still-declining-but-slowing trajectory make both plausible, not
-guaranteed, outcomes by ba100000. Representative generated text at
-ba50000 is in `sample_text/`.
+100k run. From ba45000 onward GenPPL settles into a slowly-declining
+**137-145 band**, never a hard plateau but clearly a slow-refinement regime
+rather than another phase transition -- consistent with P9's own post-50k
+behavior, just starting (and staying) at a substantially better level.
+Representative generated text at each milestone is in `sample_text/`.
+
+## 4. Extending training to 200k steps (ba70000 -> ongoing)
+
+At ba70000/100000, loss and GenPPL were still improving but slowing (see
+Sec 3), with GenPPL (145.37) not yet below the task's <100 target or P9's
+final 132.21. Rather than stop at the original 100k budget, training was
+**extended to a 200k-step horizon, resumed from the ba70000 checkpoint**:
+the live 100k run was terminated cleanly (SIGTERM, both GPUs confirmed
+freed), then immediately relaunched with the *same* run name/directory
+(so composer's autoresume picks up `latest-rank{0,1}.pt` = ba70000) and
+only `composer.lr_scheduler.t_max` / `composer.trainer.max_duration`
+changed from `100000ba` to `200000ba` -- architecture, data, optimizer,
+batch size, and every other mechanism are byte-for-byte unchanged.
+
+**A non-obvious side effect**: because the cosine schedule is re-anchored
+to the new horizon, extending `t_max` effectively **resets the learning
+rate back up**. At ba70000 under the old 100k schedule, LR had decayed to
+~6.5e-5 (69% through the decay span); under the new 200k schedule at the
+same step, LR jumps back to ~2.2e-4 (only 35% through the new span). This
+is an intended consequence of the extension, not a bug -- it gives the
+model fresh capacity to keep learning rather than coasting at a
+near-zero LR. Eval loss showed a brief one-interval wobble right at the
+reset (ba80000 did not set a new best) before resuming a clean,
+steadily-improving streak through ba115000+, with per-5k-step decrements
+stabilizing around -0.002 to -0.004 instead of continuing to shrink toward
+zero as they had been pre-extension.
+
+## 5. Inference-time-schedule ablation: FLM decoding-error vs. uniform physical time
+
+**Motivation**: every SetFlow generation call places its `num_flow_steps`
+Euler integration steps according to `flow_time_schedule="flm_decoding_error"`
+(Sec 1 of the P9 writeup) -- steps are spaced uniformly in tau (task
+difficulty) and mapped through the nonlinear alpha(t,V) curve into physical
+interpolation time `t`, concentrating steps in the high-signal region near
+t=1. This is the same reparameterization training's own tau-sampling uses,
+so it was the natural inference-time default -- but it had never been
+ablated against the simpler alternative of spacing steps uniformly in raw
+physical time `t` instead.
+
+**Implementation** (inference-time-only; no training or model change in
+either direction -- same checkpoint, same weights): added
+`TimeReparam.t_to_tau` (`src/denoiser/time_reparam.py`), the inverse of the
+existing `tau_to_t`, and a `time_schedule` parameter to
+`SetFlow.generate()`/`_solve_candidates()` (`src/denoiser/setflow.py`) with
+two options:
+- `flm_decoding_error` (the prior-only behavior): steps uniform in tau,
+  physical-time grid from `tau_to_t`.
+- `uniform_physical`: steps uniform in raw physical time `t` directly; the
+  network is still conditioned on the *correct* tau for whatever `t` each
+  step actually sits at (via `t_to_tau`), so only the step-placement grid
+  changes, not the conditioning semantics the model was trained under.
+
+Exposed as `--time-schedule` on `scripts/eval/generate_samples_setflow.py`
+and threaded through `scripts/eval/periodic_setflow_eval.py`.
+
+### Results at the standard 16-step eval budget (150 samples, 3 checkpoints)
+
+| checkpoint | schedule | GenPPL | entropy (ratio) | repeat-1/2/4gram | MAUVE |
+|---|---|---|---|---|---|
+| ba50000 | flm_decoding_error (old default) | 144.26 | 4.330 (0.892) | --/--/0.0003 | 0.8328 +/- 0.0539 |
+| ba50000 | **uniform_physical** | **112.54** | 4.2833 (0.8828) | 0.3108/0.0407/0.0009 | **0.8856 +/- 0.0325** |
+| ba60000 | flm_decoding_error (old default) | 142.81 | 4.3234 (0.8910) | 0.2876/0.0347/0.0003 | 0.8616 +/- 0.0526 |
+| ba60000 | **uniform_physical** | **104.45** | 4.2890 (0.8840) | 0.3049/0.0416/0.0007 | **0.9056 +/- 0.0740** |
+| ba70000 | flm_decoding_error (old default) | 145.37 | 4.3305 (0.8925) | 0.2841/0.0334/0.0001 | 0.8195 +/- 0.0390 |
+| ba70000 | **uniform_physical** | **111.47** | 4.2916 (0.8845) | 0.3033/0.0414/0.0006 | **0.8969 +/- 0.0509** |
+
+`uniform_physical` wins **every single metric at every checkpoint tested**
+at 16 steps -- GenPPL drops by 30-38 points and MAUVE rises by 0.05-0.08
+each time, consistently, not noise. Entropy is slightly lower and
+repetition slightly higher under `uniform_physical`, but not enough to
+explain away the GenPPL/MAUVE gap. This runs counter to the FLM paper's own
+premise that concentrating steps near the high-signal region should help --
+a plausible explanation is that training already samples tau broadly
+(uniformly) regardless of inference-time step placement, so at inference
+the extra steps spent early (low-signal, `uniform_physical`'s profile) act
+as additional refinement passes rather than being wasted, while
+`flm_decoding_error`'s front-loading onto the late high-signal region may
+leave fewer steps available for early rough corrections.
+
+### Results at 32 steps (ba60000 only) -- the advantage does not hold uniformly
+
+| schedule (32 steps) | GenPPL | entropy (ratio) | repeat-1/2/4gram | MAUVE |
+|---|---|---|---|---|
+| flm_decoding_error | 141.03 | 4.3216 (0.8907) | 0.2877/0.0338/0.0002 | **0.8140 +/- 0.1044** |
+| uniform_physical | **136.76** | 4.2977 (0.8858) | 0.2988/0.0276/0.0008 | 0.6363 +/- 0.1427 |
+
+At 32 steps, `uniform_physical` still wins GenPPL slightly but **loses
+badly on MAUVE** (0.636 vs 0.814, with a much wider bootstrap std,
+suggesting less consistent sample quality). The `uniform_physical`
+advantage is therefore step-count-dependent, not universal -- it is a
+clear win at the standard 16-step budget (the eval default), but the
+trade-off changes direction at 32 steps. This deserves a deeper sweep
+before treating it as a general principle.
+
+### Decision: `uniform_physical` promoted to the default for evaluation
+
+Given the clean, consistent 3-checkpoint win at the standard 16-step eval
+budget, **`uniform_physical` is now the default `--time-schedule` for
+`generate_samples_setflow.py` and `periodic_setflow_eval.py`** (both were
+`flm_decoding_error`-only before). This is an evaluation-pipeline default
+change only -- `SetFlow.generate()`'s own signature default and the
+training-time `flow_time_schedule` config are untouched, so the switch is
+fully reversible and does not alter the trained checkpoints. All milestones
+from ba120000 onward use `uniform_physical`; a backfill re-evaluation of
+every earlier milestone (ba5000-ba115000) is in progress to make the full
+record consistent (see `results/p11/manifest_uniform_physical_backfill.json`
+once complete -- not yet merged into this doc as of this writing).

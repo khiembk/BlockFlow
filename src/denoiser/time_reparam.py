@@ -65,6 +65,12 @@ class TimeReparam:
         alpha_sorted, t_sorted = alpha_grid[order], t_grid[order]
         unique_alpha, unique_idx = np.unique(alpha_sorted, return_index=True)
         self._alpha_to_t = CubicSpline(unique_alpha, t_sorted[unique_idx])
+        # Inverse direction, for the uniform-physical-time inference ablation
+        # (Sec 6.3's `time_schedule="uniform_physical"`): t_grid is already
+        # strictly increasing (np.linspace) and alpha_grid is monotonic by
+        # construction (the `+= (t-1)*1e-10` strict-monotonicity trick in
+        # `compute_alpha_exact`), so this direction needs no dedup.
+        self._t_to_alpha = CubicSpline(t_grid, alpha_grid)
 
     def tau_to_t(self, tau: torch.Tensor) -> torch.Tensor:
         """Maps tau (uniform-in-difficulty) to the raw interpolation time t
@@ -73,3 +79,15 @@ class TimeReparam:
         t = self._alpha_to_t(tau.detach().cpu().double().numpy())
         t = np.clip(t, 0.0, 1.0)
         return torch.from_numpy(t).to(device=device, dtype=dtype)
+
+    def t_to_tau(self, t: torch.Tensor) -> torch.Tensor:
+        """Inverse of `tau_to_t`: maps a raw interpolation time t to the
+        task-difficulty value (alpha) the model was trained to interpret as
+        its network-time conditioning. Used only by the uniform-physical-time
+        inference ablation, to keep the network's conditioning semantically
+        faithful (the correct difficulty level for the actual noise level)
+        even when the step-placement grid is no longer FLM-reparameterized."""
+        dtype, device = t.dtype, t.device
+        tau = self._t_to_alpha(t.detach().cpu().double().numpy())
+        tau = np.clip(tau, 0.0, 1.0)
+        return torch.from_numpy(tau).to(device=device, dtype=dtype)

@@ -79,6 +79,7 @@ def _generate_one(
     planner: str,
     num_flow_steps: int,
     device: torch.device,
+    time_schedule: str = "flm_decoding_error",
 ) -> dict:
     seq = model.generate(
         batch_size=1,
@@ -87,6 +88,7 @@ def _generate_one(
         schedule_seed=seed + 10_000_000,  # kept distinct from candidate RNG
         planner=planner,
         num_flow_steps=num_flow_steps,
+        time_schedule=time_schedule,
         return_dict_in_generate=True,
     )
     raw_ids = seq.sequences[0].tolist()
@@ -115,6 +117,7 @@ def generate_samples_setflow(
     planner: str,
     num_flow_steps: int,
     device: torch.device,
+    time_schedule: str = "flm_decoding_error",
 ) -> tuple[list[dict], float]:
     """Returns `(per_attempt_records, elapsed_seconds)`. Each record carries
     the FULL raw 128-id canvas (incl. BOS), the decoded text, nfe, and
@@ -130,7 +133,9 @@ def generate_samples_setflow(
     for i in range(num_samples):
         seed = base_seed + i
         records.append(
-            _generate_one(model, tokenizer, seed, planner, num_flow_steps, device)
+            _generate_one(
+                model, tokenizer, seed, planner, num_flow_steps, device, time_schedule
+            )
         )
     elapsed = time.time() - t0
     return records, elapsed
@@ -145,12 +150,13 @@ def _worker_generate_shard(args: tuple) -> list[dict]:
         planner,
         num_flow_steps,
         device_str,
+        time_schedule,
     ) = args
     device = torch.device(device_str)
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
     model, _ = load_setflow_checkpoint(checkpoint_path, config_path, tokenizer, device)
     return [
-        _generate_one(model, tokenizer, seed, planner, num_flow_steps, device)
+        _generate_one(model, tokenizer, seed, planner, num_flow_steps, device, time_schedule)
         for seed in seeds
     ]
 
@@ -165,6 +171,7 @@ def generate_samples_setflow_parallel(
     num_flow_steps: int,
     device_str: str,
     num_workers: int,
+    time_schedule: str = "flm_decoding_error",
 ) -> tuple[list[dict], float]:
     """Same output contract as `generate_samples_setflow`, but runs
     `num_workers` independent processes concurrently on the SAME GPU, each
@@ -195,6 +202,7 @@ def generate_samples_setflow_parallel(
                     planner,
                     num_flow_steps,
                     device_str,
+                    time_schedule,
                 )
                 for shard in shards
             ],
@@ -218,6 +226,20 @@ def main():
     parser.add_argument(
         "--planner", default="ranked_first_hitting_grid",
         choices=["ranked_first_hitting_grid", "singleton_replay"],
+    )
+    parser.add_argument(
+        "--time-schedule", default="uniform_physical",
+        choices=["flm_decoding_error", "uniform_physical"],
+        help="Inference-time-only choice (no model/training change either "
+        "way): 'uniform_physical' (default as of the P11 ablation -- see "
+        "docs/blockflow_p11_150m_scaling_results.md -- placed Euler steps "
+        "uniformly in raw physical time t, network conditioning is still "
+        "the correct tau for each t via TimeReparam.t_to_tau, and it beat "
+        "'flm_decoding_error' on GenPPL/MAUVE at the standard 16-step eval "
+        "budget across every checkpoint tested) vs. 'flm_decoding_error' "
+        "(places Euler steps uniformly in tau and maps through the FLM "
+        "reparam -- matches training's own tau-sampling convention, but "
+        "scored worse at inference in that same ablation).",
     )
     parser.add_argument("--tokenizer", default="bert-base-uncased")
     parser.add_argument("--device", default="cuda:0")
@@ -243,6 +265,7 @@ def main():
             num_flow_steps=args.num_flow_steps,
             device_str=str(device),
             num_workers=args.num_workers,
+            time_schedule=args.time_schedule,
         )
         tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
         _, metadata = load_setflow_checkpoint(
@@ -261,6 +284,7 @@ def main():
             planner=args.planner,
             num_flow_steps=args.num_flow_steps,
             device=device,
+            time_schedule=args.time_schedule,
         )
 
     samples = [r["decoded_text"] for r in records]
@@ -272,6 +296,7 @@ def main():
             "num_empty_decoded": num_empty,
             "planner": args.planner,
             "num_flow_steps": args.num_flow_steps,
+            "time_schedule": args.time_schedule,
             "base_seed": args.base_seed,
             "generation_wall_clock_seconds": elapsed,
             "mean_nfe": sum(r["nfe"] for r in records) / len(records) if records else None,

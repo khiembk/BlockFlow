@@ -293,19 +293,41 @@ class SetFlow(Denoiser):
         clean_positions: torch.LongTensor,
         candidate_positions: torch.LongTensor,
         num_flow_steps: int,
+        time_schedule: str = "flm_decoding_error",
     ) -> torch.FloatTensor:
         """Sec 6.3: resolves one candidate window conditioned on `clean_ids`
         (already-accepted tokens, in reveal order) via `num_flow_steps`
         uncached Euler evaluations. Returns the final softmax distribution
-        `q`, shape (1, K, V) -- caller takes argmax and commits."""
+        `q`, shape (1, K, V) -- caller takes argmax and commits.
+
+        `time_schedule`:
+          - "flm_decoding_error" (default, unchanged): Euler steps are placed
+            uniformly in tau (task difficulty) and mapped through the FLM
+            reparam to physical time `t`; the network is conditioned on
+            `u_grid[n]` (= tau), exactly matching training.
+          - "uniform_physical": inference-time-only ablation. Euler steps are
+            placed uniformly in raw physical time `t` instead (the pre-FLM
+            convention, which spends most steps in the low-signal region near
+            t=0 -- see `time_reparam.py`'s docstring). The network is still
+            conditioned on the CORRECT tau for whatever physical t each step
+            actually sits at (via `TimeReparam.t_to_tau`), so only the
+            step-placement grid changes, not the conditioning semantics the
+            model was trained under. No training/model change either way.
+        """
+        if time_schedule not in ("flm_decoding_error", "uniform_physical"):
+            raise ValueError(f"Unknown time_schedule {time_schedule!r}.")
         device = clean_ids.device
         num_clean = clean_ids.shape[-1]
         num_candidates = candidate_positions.shape[-1]
         vocab_size = self.vocab_size
 
         z = torch.randn(1, num_candidates, vocab_size, device=device, dtype=torch.float32)
-        u_grid = torch.linspace(0, 1, num_flow_steps + 1, device=device, dtype=torch.float32)
-        t_grid = self._time_reparam.tau_to_t(u_grid).float()
+        if time_schedule == "flm_decoding_error":
+            u_grid = torch.linspace(0, 1, num_flow_steps + 1, device=device, dtype=torch.float32)
+            t_grid = self._time_reparam.tau_to_t(u_grid).float()
+        else:
+            t_grid = torch.linspace(0, 1, num_flow_steps + 1, device=device, dtype=torch.float32)
+            u_grid = self._time_reparam.t_to_tau(t_grid).float()
         t_grid[0] = 0.0
         t_grid[-1] = 1.0
 
@@ -360,6 +382,7 @@ class SetFlow(Denoiser):
         schedule_seed: Optional[int] = None,
         planner: str = "ranked_first_hitting_grid",
         num_flow_steps: Optional[int] = None,
+        time_schedule: str = "flm_decoding_error",
         return_dict_in_generate: bool = False,
         **kwargs: Any,
     ):
@@ -415,7 +438,11 @@ class SetFlow(Denoiser):
                 candidate_positions, device=device_t, dtype=torch.long
             ).unsqueeze(0)
             q = self._solve_candidates(
-                clean_ids, clean_positions_t, candidate_positions_t, num_flow_steps
+                clean_ids,
+                clean_positions_t,
+                candidate_positions_t,
+                num_flow_steps,
+                time_schedule=time_schedule,
             )
             ids = q.argmax(-1).squeeze(0)
             idx_tensor = candidate_positions_t[0]

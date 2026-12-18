@@ -36,6 +36,7 @@ def evaluate_checkpoint(
     num_flow_steps: int,
     planner: str,
     num_workers: int = 1,
+    time_schedule: str = "uniform_physical",
 ) -> dict:
     eval_dir = run_dir / "eval" / f"step_{batch:07d}"
     eval_dir.mkdir(parents=True, exist_ok=True)
@@ -73,6 +74,8 @@ def evaluate_checkpoint(
         planner,
         "--num-workers",
         str(num_workers),
+        "--time-schedule",
+        time_schedule,
     ]
     gen_rc, gen_log_tail = run_subprocess(gen_cmd, gen_log)
 
@@ -141,6 +144,14 @@ def main():
         help="Generation workers run concurrently on the eval GPU (see "
         "generate_samples_setflow.generate_samples_setflow_parallel).",
     )
+    parser.add_argument(
+        "--time-schedule", default="uniform_physical",
+        choices=["flm_decoding_error", "uniform_physical"],
+        help="Default as of the P11 ablation (docs/blockflow_p11_150m_"
+        "scaling_results.md) -- 'uniform_physical' beat 'flm_decoding_error' "
+        "on GenPPL/MAUVE at the standard 16-step eval budget. Inference-time "
+        "choice only, no model/training change either way.",
+    )
     parser.add_argument("--poll-interval-seconds", type=float, default=60.0)
     parser.add_argument(
         "--once", action="store_true",
@@ -194,6 +205,7 @@ def main():
                 num_flow_steps=args.num_flow_steps,
                 planner=args.planner,
                 num_workers=args.num_workers,
+                time_schedule=args.time_schedule,
             )
             manifest["results"] = [
                 r for r in manifest["results"] if r["batch"] != batch
