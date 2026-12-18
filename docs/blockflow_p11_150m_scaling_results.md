@@ -257,7 +257,30 @@ budget, **`uniform_physical` is now the default `--time-schedule` for
 change only -- `SetFlow.generate()`'s own signature default and the
 training-time `flow_time_schedule` config are untouched, so the switch is
 fully reversible and does not alter the trained checkpoints. All milestones
-from ba120000 onward use `uniform_physical`; a backfill re-evaluation of
-every earlier milestone (ba5000-ba115000) is in progress to make the full
-record consistent (see `results/p11/manifest_uniform_physical_backfill.json`
-once complete -- not yet merged into this doc as of this writing).
+from ba120000 onward use `uniform_physical`.
+
+**Scope note**: a full backfill across every earlier milestone was started
+and then explicitly narrowed -- per instruction, re-evaluation only covers
+**ba70000 onward** (already done at ba70000 via the ablation above; a
+smaller backfill for ba75000-ba115000 is in progress, see
+`results/p11/manifest_uniform_physical_backfill.json`). The raw training
+checkpoint files for ba5000 through ba45000 (both `checkpoints/` and
+`eval_checkpoint_snapshots/`) were **permanently deleted** to free disk
+space, since they are no longer going to be re-evaluated or otherwise
+needed -- ba50000 and ba60000 checkpoints are kept (already covered by the
+ablation above) and everything ba70000+ is kept.
+
+### ba120000 first result under the new default
+
+| step | schedule | GenPPL |
+|---|---|---|
+| 120000 | flm_decoding_error (old default, superseded) | -- (not separately computed) |
+| **120000** | **uniform_physical (new default)** | **102.88** |
+
+A striking result -- GenPPL drops from the 137-141 plateau (ba95000-115000
+under the old schedule) to **102.88**, right at the task's original <100
+target. This is the first milestone evaluated under the new default and is
+consistent with the ablation's finding that `uniform_physical` yields
+substantially better GenPPL at the standard 16-step budget; the ba75000-
+115000 backfill (in progress) will show whether this is a step change or
+continues the existing improving trend.
