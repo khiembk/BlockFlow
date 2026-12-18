@@ -429,6 +429,123 @@
         "generation_wall_clock_seconds": 1940.9620070457458,
         "mean_nfe": 1363.3066666666666
       }
+    },
+    {
+      "batch": 60000,
+      "checkpoint_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval_checkpoint_snapshots/ep4-ba60000-rank0.pt",
+      "config_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/.hydra/config.yaml",
+      "samples_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0060000/samples.json",
+      "generate_returncode": 0,
+      "generate_log_tail": "Wrote 150 samples to /scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0060000/samples.json\n{\n  \"checkpoint_path\": \"/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval_checkpoint_snapshots/ep4-ba60000-rank0.pt\",\n  \"config_path\": \"/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/.hydra/config.yaml\",\n  \"checkpoint_mtime\": 1797546936.8197713,\n  \"batch\": null,\n  \"missing_keys\": [],\n  \"unexpected_keys\": [],\n  \"num_samples_requested\": 150,\n  \"num_samples_attempted\": 150,\n  \"num_empty_decoded\": 0,\n  \"planner\": \"ranked_first_hitting_grid\",\n  \"num_flow_steps\": 16,\n  \"base_seed\": 1234,\n  \"generation_wall_clock_seconds\": 2097.486706495285,\n  \"mean_nfe\": 1363.3066666666666\n}\n",
+      "status": "completed",
+      "ppl_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0060000/ppl.json",
+      "gen_ppl_returncode": 0,
+      "gen_ppl_log_tail": "{\n  \"gen_ppl_flm_compatible\": 142.8118133544922,\n  \"mean_nll_flm_compatible\": 4.961527910207513,\n  \"num_samples_scored\": 150,\n  \"total_valid_tokens\": 19050,\n  \"eval_model_name\": \"gpt2-large\",\n  \"max_length\": 128,\n  \"reference_group_size\": 32,\n  \"scoring_batch_size\": 8,\n  \"samples_path\": \"/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0060000/samples.json\"\n}\n",
+      "ppl_summary": {
+        "num_samples_scored": 150,
+        "total_valid_tokens": 19050,
+        "eval_model_name": "gpt2-large",
+        "max_length": 128,
+        "reference_group_size": 32,
+        "scoring_batch_size": 8,
+        "samples_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0060000/samples.json",
+        "gen_ppl": 142.8118133544922,
+        "mean_nll": 4.961527910207513
+      },
+      "samples_metadata": {
+        "checkpoint_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval_checkpoint_snapshots/ep4-ba60000-rank0.pt",
+        "config_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/.hydra/config.yaml",
+        "checkpoint_mtime": 1797546936.8197713,
+        "batch": null,
+        "missing_keys": [],
+        "unexpected_keys": [],
+        "num_samples_requested": 150,
+        "num_samples_attempted": 150,
+        "num_empty_decoded": 0,
+        "planner": "ranked_first_hitting_grid",
+        "num_flow_steps": 16,
+        "base_seed": 1234,
+        "generation_wall_clock_seconds": 2097.486706495285,
+        "mean_nfe": 1363.3066666666666
+      }
+    },
+    {
+      "batch": 65000,
+      "checkpoint_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval_checkpoint_snapshots/ep4-ba65000-rank0.pt",
+      "config_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/.hydra/config.yaml",
+      "samples_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0065000/samples.json",
+      "generate_returncode": 0,
+      "generate_log_tail": "Exception ignored in: <module 'threading' from '/scratch/khiem.tran@ad.wsu.edu/duc/conda/envs/dllm-dev/lib/python3.12/threading.py'>\nTraceback (most recent call last):\n  File \"/scratch/khiem.tran@ad.wsu.edu/duc/conda/envs/dllm-dev/lib/python3.12/threading.py\", line 1575, in _shutdown\n    def _shutdown():\n    \n  File \"/scratch/khiem.tran@ad.wsu.edu/duc/conda/envs/dllm-dev/lib/python3.12/site-packages/composer/core/engine.py\", line 123, in sigterm_handler\n    sys.exit(128 + signal)\nSystemExit: 143\nWrote 150 samples to /scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0065000/samples.json\n{\n  \"checkpoint_path\": \"/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval_checkpoint_snapshots/ep4-ba65000-rank0.pt\",\n  \"config_path\": \"/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/.hydra/config.yaml\",\n  \"checkpoint_mtime\": 1797556081.8236713,\n  \"batch\": null,\n  \"missing_keys\": [],\n  \"unexpected_keys\": [],\n  \"num_samples_requested\": 150,\n  \"num_samples_attempted\": 150,\n  \"num_empty_decoded\": 0,\n  \"planner\": \"ranked_first_hitting_grid\",\n  \"num_flow_steps\": 16,\n  \"base_seed\": 1234,\n  \"generation_wall_clock_seconds\": 2057.3271837234497,\n  \"mean_nfe\": 1363.3066666666666\n}\n",
+      "status": "completed",
+      "ppl_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0065000/ppl.json",
+      "gen_ppl_returncode": 0,
+      "gen_ppl_log_tail": "{\n  \"gen_ppl_flm_compatible\": 143.3000946044922,\n  \"mean_nll_flm_compatible\": 4.964941060223917,\n  \"num_samples_scored\": 150,\n  \"total_valid_tokens\": 19050,\n  \"eval_model_name\": \"gpt2-large\",\n  \"max_length\": 128,\n  \"reference_group_size\": 32,\n  \"scoring_batch_size\": 8,\n  \"samples_path\": \"/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0065000/samples.json\"\n}\n",
+      "ppl_summary": {
+        "num_samples_scored": 150,
+        "total_valid_tokens": 19050,
+        "eval_model_name": "gpt2-large",
+        "max_length": 128,
+        "reference_group_size": 32,
+        "scoring_batch_size": 8,
+        "samples_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0065000/samples.json",
+        "gen_ppl": 143.3000946044922,
+        "mean_nll": 4.964941060223917
+      },
+      "samples_metadata": {
+        "checkpoint_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval_checkpoint_snapshots/ep4-ba65000-rank0.pt",
+        "config_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/.hydra/config.yaml",
+        "checkpoint_mtime": 1797556081.8236713,
+        "batch": null,
+        "missing_keys": [],
+        "unexpected_keys": [],
+        "num_samples_requested": 150,
+        "num_samples_attempted": 150,
+        "num_empty_decoded": 0,
+        "planner": "ranked_first_hitting_grid",
+        "num_flow_steps": 16,
+        "base_seed": 1234,
+        "generation_wall_clock_seconds": 2057.3271837234497,
+        "mean_nfe": 1363.3066666666666
+      }
+    },
+    {
+      "batch": 70000,
+      "checkpoint_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval_checkpoint_snapshots/ep5-ba70000-rank0.pt",
+      "config_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/.hydra/config.yaml",
+      "samples_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0070000/samples.json",
+      "generate_returncode": 0,
+      "generate_log_tail": "Exception ignored in atexit callback: <function _log_traced_frames at 0x7f5a4017a0c0>\nTraceback (most recent call last):\n  File \"/scratch/khiem.tran@ad.wsu.edu/duc/conda/envs/dllm-dev/lib/python3.12/site-packages/torch/_dynamo/eval_frame.py\", line 398, in _log_traced_frames\n    log.info(msg)\n  File \"/scratch/khiem.tran@ad.wsu.edu/duc/conda/envs/dllm-dev/lib/python3.12/logging/__init__.py\", line 1529, in info\n    def info(self, msg, *args, **kwargs):\n\n  File \"/scratch/khiem.tran@ad.wsu.edu/duc/conda/envs/dllm-dev/lib/python3.12/site-packages/composer/core/engine.py\", line 123, in sigterm_handler\n    sys.exit(128 + signal)\nSystemExit: 143\nWrote 150 samples to /scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0070000/samples.json\n{\n  \"checkpoint_path\": \"/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval_checkpoint_snapshots/ep5-ba70000-rank0.pt\",\n  \"config_path\": \"/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/.hydra/config.yaml\",\n  \"checkpoint_mtime\": 1797564319.2370749,\n  \"batch\": null,\n  \"missing_keys\": [],\n  \"unexpected_keys\": [],\n  \"num_samples_requested\": 150,\n  \"num_samples_attempted\": 150,\n  \"num_empty_decoded\": 0,\n  \"planner\": \"ranked_first_hitting_grid\",\n  \"num_flow_steps\": 16,\n  \"base_seed\": 1234,\n  \"generation_wall_clock_seconds\": 1880.1096880435944,\n  \"mean_nfe\": 1363.3066666666666\n}\n",
+      "status": "completed",
+      "ppl_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0070000/ppl.json",
+      "gen_ppl_returncode": 0,
+      "gen_ppl_log_tail": "{\n  \"gen_ppl_flm_compatible\": 145.36947631835938,\n  \"mean_nll_flm_compatible\": 4.979278638143865,\n  \"num_samples_scored\": 150,\n  \"total_valid_tokens\": 19050,\n  \"eval_model_name\": \"gpt2-large\",\n  \"max_length\": 128,\n  \"reference_group_size\": 32,\n  \"scoring_batch_size\": 8,\n  \"samples_path\": \"/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0070000/samples.json\"\n}\n",
+      "ppl_summary": {
+        "num_samples_scored": 150,
+        "total_valid_tokens": 19050,
+        "eval_model_name": "gpt2-large",
+        "max_length": 128,
+        "reference_group_size": 32,
+        "scoring_batch_size": 8,
+        "samples_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval/step_0070000/samples.json",
+        "gen_ppl": 145.36947631835938,
+        "mean_nll": 4.979278638143865
+      },
+      "samples_metadata": {
+        "checkpoint_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/eval_checkpoint_snapshots/ep5-ba70000-rank0.pt",
+        "config_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_outputs/setflow_p11_lm1b_packed_150m_100k_seed1234/.hydra/config.yaml",
+        "checkpoint_mtime": 1797564319.2370749,
+        "batch": null,
+        "missing_keys": [],
+        "unexpected_keys": [],
+        "num_samples_requested": 150,
+        "num_samples_attempted": 150,
+        "num_empty_decoded": 0,
+        "planner": "ranked_first_hitting_grid",
+        "num_flow_steps": 16,
+        "base_seed": 1234,
+        "generation_wall_clock_seconds": 1880.1096880435944,
+        "mean_nfe": 1363.3066666666666
+      }
     }
   ]
 }

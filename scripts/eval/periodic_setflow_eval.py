@@ -178,7 +178,12 @@ def main():
             snapshot_dir = run_dir / "eval_checkpoint_snapshots"
             snapshot_dir.mkdir(parents=True, exist_ok=True)
             snapshot_path = snapshot_dir / ckpt.name
-            if not snapshot_path.exists():
+            if not snapshot_path.exists() or snapshot_path.stat().st_size != ckpt.stat().st_size:
+                # A prior snapshot attempt can race composer's mid-write of
+                # `ckpt` and silently copy a truncated file (no OSError is
+                # raised, so snapshot_checkpoint_with_retry's own retry loop
+                # never triggers) -- a size mismatch means the existing
+                # snapshot is stale/corrupt and must be redone.
                 snapshot_checkpoint_with_retry(ckpt, snapshot_path)
             result = evaluate_checkpoint(
                 run_dir=run_dir,
