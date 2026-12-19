@@ -118,6 +118,40 @@
       "repeat_unigram": 0.31616797900262467,
       "repeat_bigram": 0.04756613756613758,
       "repeat_4gram": 0.002043010752688171
+    },
+    {
+      "batch": 110000,
+      "status": "completed",
+      "samples_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_p11_eval/uniform_physical_backfill/step_0110000/samples.json",
+      "gen_ppl": 105.22227478027344,
+      "mauve": {
+        "mean": 0.8913680799530601,
+        "std": 0.0596092552099229,
+        "sample_std": 0.06664517336876055,
+        "count": 5
+      },
+      "entropy_nats": 4.266646597864964,
+      "entropy_ratio": 0.879352841137936,
+      "repeat_unigram": 0.313753280839895,
+      "repeat_bigram": 0.0415873015873016,
+      "repeat_4gram": 0.001182795698924731
+    },
+    {
+      "batch": 115000,
+      "status": "completed",
+      "samples_path": "/scratch/khiem.tran@ad.wsu.edu/blockflow_p11_eval/uniform_physical_backfill/step_0115000/samples.json",
+      "gen_ppl": 104.922607421875,
+      "mauve": {
+        "mean": 0.8468111173703841,
+        "std": 0.04422665636334137,
+        "sample_std": 0.049446905022977466,
+        "count": 5
+      },
+      "entropy_nats": 4.268671045793294,
+      "entropy_ratio": 0.8797700784217558,
+      "repeat_unigram": 0.3124409448818898,
+      "repeat_bigram": 0.04312169312169314,
+      "repeat_4gram": 0.0009677419354838701
     }
   ]
 }

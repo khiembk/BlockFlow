@@ -111,6 +111,53 @@ class SetFlowConfig(DenoiserConfig):
         self.eos_token_id = 102
 
 
+# P12a diagnostic grids (docs/euler_grid_regression_diagnostic.md): a 2x2
+# factorial crossing of the early (t in [0, 0.875]) and late (t in
+# [0.875, 1]) portions of the existing 16-step ("A") and 32-step ("B")
+# uniform-physical-time grids, isolating which region drives the 32-step
+# regression documented in docs/larger_steps_worst.md. Endpoint 1.0 is
+# included in every grid but -- exactly as for "flm_decoding_error"/
+# "uniform_physical" -- is never itself used as a network_time query (the
+# solver loop below returns `q` on its last iteration before reaching it).
+_P12A_GRID_A = [i / 16 for i in range(17)]
+_P12A_GRID_B = [i / 32 for i in range(33)]
+_P12A_LATE_EXTRA = (29 / 32, 31 / 32)
+_P12A_GRID_C = sorted(set(_P12A_GRID_A) | set(_P12A_LATE_EXTRA))  # early=A, late=B
+_P12A_GRID_D = sorted(set(_P12A_GRID_B) - set(_P12A_LATE_EXTRA))  # early=B, late=A
+assert len(_P12A_GRID_C) == 19 and len(_P12A_GRID_D) == 31
+
+
+def _build_time_grid(
+    time_reparam: TimeReparam,
+    time_schedule: str,
+    num_flow_steps: int,
+    device: torch.device,
+) -> tuple[torch.FloatTensor, torch.FloatTensor]:
+    """Returns `(t_grid, u_grid)`, each of length `effective_num_flow_steps +
+    1` where `effective_num_flow_steps = len(t_grid) - 1` -- callers must
+    derive the step count FROM the returned grid, not assume it equals the
+    requested `num_flow_steps`: the two P12a diagnostic schedules below are
+    fixed-shape (18 and 30 steps respectively) regardless of what was
+    requested, exactly mirroring "uniform_physical"'s own
+    `t_to_tau`-conditioning convention but with a non-equally-spaced
+    physical grid."""
+    if time_schedule == "flm_decoding_error":
+        u_grid = torch.linspace(0, 1, num_flow_steps + 1, device=device, dtype=torch.float32)
+        t_grid = time_reparam.tau_to_t(u_grid).float()
+    elif time_schedule == "uniform_physical":
+        t_grid = torch.linspace(0, 1, num_flow_steps + 1, device=device, dtype=torch.float32)
+        u_grid = time_reparam.t_to_tau(t_grid).float()
+    elif time_schedule in ("early16_late32", "early32_late16"):
+        values = _P12A_GRID_C if time_schedule == "early16_late32" else _P12A_GRID_D
+        t_grid = torch.tensor(values, device=device, dtype=torch.float32)
+        u_grid = time_reparam.t_to_tau(t_grid).float()
+    else:
+        raise ValueError(f"Unknown time_schedule {time_schedule!r}.")
+    t_grid[0] = 0.0
+    t_grid[-1] = 1.0
+    return t_grid, u_grid
+
+
 class SetFlow(Denoiser):
     """Dense dual-copy singleton-conditional continuous-flow denoiser.
 
@@ -313,23 +360,20 @@ class SetFlow(Denoiser):
             actually sits at (via `TimeReparam.t_to_tau`), so only the
             step-placement grid changes, not the conditioning semantics the
             model was trained under. No training/model change either way.
+          - "early16_late32" / "early32_late16": P12a diagnostic grids (see
+            `docs/euler_grid_regression_diagnostic.md`) -- fixed-shape 2x2
+            factorial crosses of the early/late portions of the 16- and
+            32-step uniform-physical grids, overriding `num_flow_steps` to
+            18/30 respectively regardless of the value passed in.
         """
-        if time_schedule not in ("flm_decoding_error", "uniform_physical"):
-            raise ValueError(f"Unknown time_schedule {time_schedule!r}.")
         device = clean_ids.device
         num_clean = clean_ids.shape[-1]
         num_candidates = candidate_positions.shape[-1]
         vocab_size = self.vocab_size
 
+        t_grid, u_grid = _build_time_grid(self._time_reparam, time_schedule, num_flow_steps, device)
+        num_flow_steps = len(t_grid) - 1
         z = torch.randn(1, num_candidates, vocab_size, device=device, dtype=torch.float32)
-        if time_schedule == "flm_decoding_error":
-            u_grid = torch.linspace(0, 1, num_flow_steps + 1, device=device, dtype=torch.float32)
-            t_grid = self._time_reparam.tau_to_t(u_grid).float()
-        else:
-            t_grid = torch.linspace(0, 1, num_flow_steps + 1, device=device, dtype=torch.float32)
-            u_grid = self._time_reparam.t_to_tau(t_grid).float()
-        t_grid[0] = 0.0
-        t_grid[-1] = 1.0
 
         keep = build_generation_keep_mask(num_clean, num_candidates, device=device)
         attn_mask_float = self._preprocess_attention_mask(
@@ -394,6 +438,13 @@ class SetFlow(Denoiser):
         num_flow_steps = num_flow_steps or self.num_flow_steps
         length = self.length
         device_t = torch.device(device)
+        # Resolve the EFFECTIVE step count once (the P12a diagnostic grids
+        # are fixed-shape and override whatever was requested) so NFE
+        # accounting below always matches what `_solve_candidates` actually
+        # runs per round -- deterministic, so recomputing it again inside
+        # `_solve_candidates` for each candidate group is harmless.
+        _probe_t_grid, _ = _build_time_grid(self._time_reparam, time_schedule, num_flow_steps, device_t)
+        num_flow_steps = len(_probe_t_grid) - 1
 
         canvas = torch.empty(length, dtype=torch.long, device=device_t)
         known = torch.zeros(length, dtype=torch.bool, device=device_t)

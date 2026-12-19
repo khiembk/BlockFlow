@@ -229,7 +229,7 @@ def main():
     )
     parser.add_argument(
         "--time-schedule", default="uniform_physical",
-        choices=["flm_decoding_error", "uniform_physical"],
+        choices=["flm_decoding_error", "uniform_physical", "early16_late32", "early32_late16"],
         help="Inference-time-only choice (no model/training change either "
         "way): 'uniform_physical' (default as of the P11 ablation -- see "
         "docs/blockflow_p11_150m_scaling_results.md -- placed Euler steps "
@@ -239,7 +239,11 @@ def main():
         "budget across every checkpoint tested) vs. 'flm_decoding_error' "
         "(places Euler steps uniformly in tau and maps through the FLM "
         "reparam -- matches training's own tau-sampling convention, but "
-        "scored worse at inference in that same ablation).",
+        "scored worse at inference in that same ablation) vs. the P12a "
+        "diagnostic grids 'early16_late32' (18 steps: A's early region + "
+        "B's late region) / 'early32_late16' (30 steps: B's early region + "
+        "A's late region) -- see docs/euler_grid_regression_diagnostic.md. "
+        "The latter two ignore --num-flow-steps (fixed-shape grids).",
     )
     parser.add_argument("--tokenizer", default="bert-base-uncased")
     parser.add_argument("--device", default="cuda:0")
@@ -289,13 +293,20 @@ def main():
 
     samples = [r["decoded_text"] for r in records]
     num_empty = sum(1 for s in samples if not s.strip())
+    # P12a's two diagnostic schedules are fixed-shape grids that override
+    # whatever --num-flow-steps was passed (see SetFlow._build_time_grid) --
+    # record the ACTUAL effective step count, not the possibly-stale CLI arg.
+    _p12a_effective_steps = {"early16_late32": 18, "early32_late16": 30}
+    effective_num_flow_steps = _p12a_effective_steps.get(
+        args.time_schedule, args.num_flow_steps
+    )
     metadata.update(
         {
             "num_samples_requested": args.num_samples,
             "num_samples_attempted": len(records),
             "num_empty_decoded": num_empty,
             "planner": args.planner,
-            "num_flow_steps": args.num_flow_steps,
+            "num_flow_steps": effective_num_flow_steps,
             "time_schedule": args.time_schedule,
             "base_seed": args.base_seed,
             "generation_wall_clock_seconds": elapsed,
