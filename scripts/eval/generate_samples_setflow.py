@@ -22,7 +22,7 @@ from scripts.eval.generate_samples_blockflow import (
 )
 from scripts.eval.token_diversity import token_diversity_diagnostics
 from scripts.utils import register_useful_resolvers
-from src.denoiser.setflow import SetFlow
+from src.denoiser.setflow import SetFlow, _build_time_grid
 
 register_useful_resolvers()
 
@@ -80,6 +80,7 @@ def _generate_one(
     num_flow_steps: int,
     device: torch.device,
     time_schedule: str = "flm_decoding_error",
+    mix_alpha: float | None = None,
 ) -> dict:
     seq = model.generate(
         batch_size=1,
@@ -89,6 +90,7 @@ def _generate_one(
         planner=planner,
         num_flow_steps=num_flow_steps,
         time_schedule=time_schedule,
+        mix_alpha=mix_alpha,
         return_dict_in_generate=True,
     )
     raw_ids = seq.sequences[0].tolist()
@@ -118,6 +120,7 @@ def generate_samples_setflow(
     num_flow_steps: int,
     device: torch.device,
     time_schedule: str = "flm_decoding_error",
+    mix_alpha: float | None = None,
 ) -> tuple[list[dict], float]:
     """Returns `(per_attempt_records, elapsed_seconds)`. Each record carries
     the FULL raw 128-id canvas (incl. BOS), the decoded text, nfe, and
@@ -134,7 +137,7 @@ def generate_samples_setflow(
         seed = base_seed + i
         records.append(
             _generate_one(
-                model, tokenizer, seed, planner, num_flow_steps, device, time_schedule
+                model, tokenizer, seed, planner, num_flow_steps, device, time_schedule, mix_alpha
             )
         )
     elapsed = time.time() - t0
@@ -151,12 +154,13 @@ def _worker_generate_shard(args: tuple) -> list[dict]:
         num_flow_steps,
         device_str,
         time_schedule,
+        mix_alpha,
     ) = args
     device = torch.device(device_str)
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
     model, _ = load_setflow_checkpoint(checkpoint_path, config_path, tokenizer, device)
     return [
-        _generate_one(model, tokenizer, seed, planner, num_flow_steps, device, time_schedule)
+        _generate_one(model, tokenizer, seed, planner, num_flow_steps, device, time_schedule, mix_alpha)
         for seed in seeds
     ]
 
@@ -172,6 +176,7 @@ def generate_samples_setflow_parallel(
     device_str: str,
     num_workers: int,
     time_schedule: str = "flm_decoding_error",
+    mix_alpha: float | None = None,
 ) -> tuple[list[dict], float]:
     """Same output contract as `generate_samples_setflow`, but runs
     `num_workers` independent processes concurrently on the SAME GPU, each
@@ -203,6 +208,7 @@ def generate_samples_setflow_parallel(
                     num_flow_steps,
                     device_str,
                     time_schedule,
+                    mix_alpha,
                 )
                 for shard in shards
             ],
@@ -229,7 +235,13 @@ def main():
     )
     parser.add_argument(
         "--time-schedule", default="uniform_physical",
-        choices=["flm_decoding_error", "uniform_physical", "early16_late32", "early32_late16"],
+        choices=[
+            "flm_decoding_error",
+            "uniform_physical",
+            "early16_late32",
+            "early32_late16",
+            "mixed_physical_flm",
+        ],
         help="Inference-time-only choice (no model/training change either "
         "way): 'uniform_physical' (default as of the P11 ablation -- see "
         "docs/blockflow_p11_150m_scaling_results.md -- placed Euler steps "
@@ -242,8 +254,19 @@ def main():
         "scored worse at inference in that same ablation) vs. the P12a "
         "diagnostic grids 'early16_late32' (18 steps: A's early region + "
         "B's late region) / 'early32_late16' (30 steps: B's early region + "
-        "A's late region) -- see docs/euler_grid_regression_diagnostic.md. "
-        "The latter two ignore --num-flow-steps (fixed-shape grids).",
+        "A's late region) -- see docs/euler_grid_regression_diagnostic.md -- "
+        "vs. 'mixed_physical_flm' (P12, requires --mix-alpha in [0,1]: "
+        "places steps uniformly in (1-alpha)*t + alpha*tau(t) space, a "
+        "convex combination of uniform_physical (alpha=0) and "
+        "flm_decoding_error (alpha=1) step PLACEMENT -- conditioning is "
+        "always the original t_to_tau(t) regardless of alpha) -- see "
+        "docs/p12_mixed_schedule_results.md. The two P12a grids ignore "
+        "--num-flow-steps (fixed-shape); mixed_physical_flm honors it.",
+    )
+    parser.add_argument(
+        "--mix-alpha", type=float, default=None,
+        help="Required when --time-schedule=mixed_physical_flm, must be in "
+        "[0, 1]. Ignored for every other schedule.",
     )
     parser.add_argument("--tokenizer", default="bert-base-uncased")
     parser.add_argument("--device", default="cuda:0")
@@ -255,6 +278,10 @@ def main():
         "reference path, unchanged.",
     )
     args = parser.parse_args()
+    if args.time_schedule == "mixed_physical_flm" and args.mix_alpha is None:
+        parser.error("--mix-alpha is required when --time-schedule=mixed_physical_flm")
+    if args.mix_alpha is not None and not (0.0 <= args.mix_alpha <= 1.0):
+        parser.error(f"--mix-alpha must be in [0, 1], got {args.mix_alpha}")
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
 
@@ -270,9 +297,10 @@ def main():
             device_str=str(device),
             num_workers=args.num_workers,
             time_schedule=args.time_schedule,
+            mix_alpha=args.mix_alpha,
         )
         tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
-        _, metadata = load_setflow_checkpoint(
+        model, metadata = load_setflow_checkpoint(
             args.checkpoint_path, args.config_path, tokenizer, device
         )
     else:
@@ -289,17 +317,21 @@ def main():
             num_flow_steps=args.num_flow_steps,
             device=device,
             time_schedule=args.time_schedule,
+            mix_alpha=args.mix_alpha,
         )
 
     samples = [r["decoded_text"] for r in records]
     num_empty = sum(1 for s in samples if not s.strip())
-    # P12a's two diagnostic schedules are fixed-shape grids that override
-    # whatever --num-flow-steps was passed (see SetFlow._build_time_grid) --
-    # record the ACTUAL effective step count, not the possibly-stale CLI arg.
-    _p12a_effective_steps = {"early16_late32": 18, "early32_late16": 30}
-    effective_num_flow_steps = _p12a_effective_steps.get(
-        args.time_schedule, args.num_flow_steps
+    # Resolve the ACTUAL grid used (the two P12a diagnostic schedules are
+    # fixed-shape and override whatever --num-flow-steps was requested; see
+    # SetFlow._build_time_grid) -- single source of truth, not a hardcoded
+    # lookup, so this also covers "mixed_physical_flm" (which honors
+    # --num-flow-steps but whose grid is alpha-dependent) automatically.
+    t_grid, u_grid = _build_time_grid(
+        model._time_reparam, args.time_schedule, args.num_flow_steps, device,
+        mix_alpha=args.mix_alpha,
     )
+    effective_num_flow_steps = len(t_grid) - 1
     metadata.update(
         {
             "num_samples_requested": args.num_samples,
@@ -308,6 +340,9 @@ def main():
             "planner": args.planner,
             "num_flow_steps": effective_num_flow_steps,
             "time_schedule": args.time_schedule,
+            "mix_alpha": args.mix_alpha,
+            "t_grid": [float(x) for x in t_grid.tolist()],
+            "u_grid_tau": [float(x) for x in u_grid.tolist()],
             "base_seed": args.base_seed,
             "generation_wall_clock_seconds": elapsed,
             "mean_nfe": sum(r["nfe"] for r in records) / len(records) if records else None,

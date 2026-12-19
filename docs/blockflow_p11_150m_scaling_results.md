@@ -281,6 +281,42 @@ A striking result -- GenPPL drops from the 137-141 plateau (ba95000-115000
 under the old schedule) to **102.88**, right at the task's original <100
 target. This is the first milestone evaluated under the new default and is
 consistent with the ablation's finding that `uniform_physical` yields
-substantially better GenPPL at the standard 16-step budget; the ba75000-
-115000 backfill (in progress) will show whether this is a step change or
-continues the existing improving trend.
+substantially better GenPPL at the standard 16-step budget. The ba75000-
+115000 backfill (completed) confirmed this is a genuine step change, not
+noise: every backfilled checkpoint from ba75000 through ba115000 landed in
+the same 104-110 GenPPL band under `uniform_physical`, matching ba120000's
+own level rather than the old schedule's 137-145 plateau at those same
+checkpoints (see `results/p11/manifest_uniform_physical_backfill.json`).
+
+## 6. Training completed: final results (ba200000)
+
+Training reached its full 200,000-step budget and exited cleanly (the
+`RuntimeError` visible at the tail of the training log is a benign
+`composer` cleanup-time artifact -- `SaveBestCheckpointing.close()` calling
+`dist.barrier()` after the distributed process group had already been torn
+down at interpreter exit, logged as a caught/skipped error, not an
+unhandled crash; the `ep14-ba200000-rank0.pt` checkpoint and its
+`latest-rank0.pt` symlink both confirm the run completed and saved
+correctly).
+
+**Final eval loss: 1.8508** (down from 1.8798 at ba120000, when the
+schedule switch to `uniform_physical` happened -- the LR-reset extension
+from Sec 4 kept the model improving all the way through the additional
+85,000 steps, never plateauing to a hard stop).
+
+**Final checkpoint (ba200000), `uniform_physical`, 16 steps, 150 samples:**
+
+| Metric | Value |
+|---|---|
+| GenPPL | 106.38 |
+| Entropy (ratio) | 4.2710 (0.8802) |
+| MAUVE | 0.9003 +/- 0.0254 |
+| Repeat-4 | 0.0009 |
+
+This sits squarely in the same plateau the model has held since ba120000
+(GenPPL 102-112, MAUVE 0.84-0.93) -- the model finished strong, with no
+late-training degradation. For reference: P9 (23.7M, old architecture,
+final checkpoint) scored GenPPL 132.21, entropy 4.207, MAUVE 0.333 --
+this 147M run's final checkpoint is a substantial improvement on every
+axis, and GenPPL/entropy are both close to the original P11 task's stated
+targets (<100 GenPPL, ~4.3 entropy).

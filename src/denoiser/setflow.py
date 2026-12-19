@@ -132,6 +132,7 @@ def _build_time_grid(
     time_schedule: str,
     num_flow_steps: int,
     device: torch.device,
+    mix_alpha: Optional[float] = None,
 ) -> tuple[torch.FloatTensor, torch.FloatTensor]:
     """Returns `(t_grid, u_grid)`, each of length `effective_num_flow_steps +
     1` where `effective_num_flow_steps = len(t_grid) - 1` -- callers must
@@ -140,7 +141,15 @@ def _build_time_grid(
     fixed-shape (18 and 30 steps respectively) regardless of what was
     requested, exactly mirroring "uniform_physical"'s own
     `t_to_tau`-conditioning convention but with a non-equally-spaced
-    physical grid."""
+    physical grid.
+
+    For EVERY schedule, `u_grid` (the actual `network_time` conditioning
+    fed to the model) is always `time_reparam.t_to_tau(t_grid)` -- the
+    ORIGINAL, unmixed tau(t) -- never `tau_alpha(t)` or `n/N`. Only the
+    PLACEMENT of the physical grid points differs between schedules; the
+    network always sees the true task-difficulty for wherever it actually
+    is.
+    """
     if time_schedule == "flm_decoding_error":
         u_grid = torch.linspace(0, 1, num_flow_steps + 1, device=device, dtype=torch.float32)
         t_grid = time_reparam.tau_to_t(u_grid).float()
@@ -150,6 +159,21 @@ def _build_time_grid(
     elif time_schedule in ("early16_late32", "early32_late16"):
         values = _P12A_GRID_C if time_schedule == "early16_late32" else _P12A_GRID_D
         t_grid = torch.tensor(values, device=device, dtype=torch.float32)
+        u_grid = time_reparam.t_to_tau(t_grid).float()
+    elif time_schedule == "mixed_physical_flm":
+        if mix_alpha is None:
+            raise ValueError("time_schedule='mixed_physical_flm' requires mix_alpha.")
+        if not (0.0 <= mix_alpha <= 1.0):
+            raise ValueError(f"mix_alpha must lie in [0, 1], got {mix_alpha!r}.")
+        if mix_alpha == 0.0:
+            # Recurse into the exact existing branch -- bitwise parity with
+            # "uniform_physical", not just numerically close (a round-trip
+            # through t_to_tau/tau_to_t would otherwise perturb u_grid in
+            # the last few ULPs relative to the branch's own computation).
+            return _build_time_grid(time_reparam, "uniform_physical", num_flow_steps, device)
+        elif mix_alpha == 1.0:
+            return _build_time_grid(time_reparam, "flm_decoding_error", num_flow_steps, device)
+        t_grid = time_reparam.build_mixed_grid(mix_alpha, num_flow_steps).to(device)
         u_grid = time_reparam.t_to_tau(t_grid).float()
     else:
         raise ValueError(f"Unknown time_schedule {time_schedule!r}.")
@@ -341,6 +365,7 @@ class SetFlow(Denoiser):
         candidate_positions: torch.LongTensor,
         num_flow_steps: int,
         time_schedule: str = "flm_decoding_error",
+        mix_alpha: Optional[float] = None,
     ) -> torch.FloatTensor:
         """Sec 6.3: resolves one candidate window conditioned on `clean_ids`
         (already-accepted tokens, in reveal order) via `num_flow_steps`
@@ -365,13 +390,23 @@ class SetFlow(Denoiser):
             factorial crosses of the early/late portions of the 16- and
             32-step uniform-physical grids, overriding `num_flow_steps` to
             18/30 respectively regardless of the value passed in.
+          - "mixed_physical_flm" (P12, requires `mix_alpha` in [0,1]): Euler
+            steps are placed uniformly in `tau_alpha(t) = (1-mix_alpha)*t +
+            mix_alpha*alpha(t,V)` space (see `TimeReparam.build_mixed_grid`),
+            a convex combination of the "uniform_physical" (alpha=0) and
+            "flm_decoding_error" (alpha=1) step-PLACEMENT principles. The
+            network conditioning is, as always, the ORIGINAL (unmixed)
+            `t_to_tau(t)` -- `mix_alpha` only ever changes where the physical
+            grid points sit, never what the model is told once it's queried.
         """
         device = clean_ids.device
         num_clean = clean_ids.shape[-1]
         num_candidates = candidate_positions.shape[-1]
         vocab_size = self.vocab_size
 
-        t_grid, u_grid = _build_time_grid(self._time_reparam, time_schedule, num_flow_steps, device)
+        t_grid, u_grid = _build_time_grid(
+            self._time_reparam, time_schedule, num_flow_steps, device, mix_alpha=mix_alpha
+        )
         num_flow_steps = len(t_grid) - 1
         z = torch.randn(1, num_candidates, vocab_size, device=device, dtype=torch.float32)
 
@@ -427,6 +462,7 @@ class SetFlow(Denoiser):
         planner: str = "ranked_first_hitting_grid",
         num_flow_steps: Optional[int] = None,
         time_schedule: str = "flm_decoding_error",
+        mix_alpha: Optional[float] = None,
         return_dict_in_generate: bool = False,
         **kwargs: Any,
     ):
@@ -443,7 +479,9 @@ class SetFlow(Denoiser):
         # accounting below always matches what `_solve_candidates` actually
         # runs per round -- deterministic, so recomputing it again inside
         # `_solve_candidates` for each candidate group is harmless.
-        _probe_t_grid, _ = _build_time_grid(self._time_reparam, time_schedule, num_flow_steps, device_t)
+        _probe_t_grid, _ = _build_time_grid(
+            self._time_reparam, time_schedule, num_flow_steps, device_t, mix_alpha=mix_alpha
+        )
         num_flow_steps = len(_probe_t_grid) - 1
 
         canvas = torch.empty(length, dtype=torch.long, device=device_t)
@@ -494,6 +532,7 @@ class SetFlow(Denoiser):
                 candidate_positions_t,
                 num_flow_steps,
                 time_schedule=time_schedule,
+                mix_alpha=mix_alpha,
             )
             ids = q.argmax(-1).squeeze(0)
             idx_tensor = candidate_positions_t[0]

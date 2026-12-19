@@ -71,6 +71,13 @@ class TimeReparam:
         # construction (the `+= (t-1)*1e-10` strict-monotonicity trick in
         # `compute_alpha_exact`), so this direction needs no dedup.
         self._t_to_alpha = CubicSpline(t_grid, alpha_grid)
+        # Dense physical-time LUT, retained (not just the spline) for P12's
+        # mixed_physical_flm schedule (`build_mixed_grid` below), which needs
+        # to invert a NEW function of t (a convex combination of t itself and
+        # alpha(t)) that isn't one of the two directions already cached above.
+        self._t_grid_dense = t_grid
+        self._alpha_grid_dense = alpha_grid
+        self._mixed_grid_cache: dict[tuple[float, int], torch.Tensor] = {}
 
     def tau_to_t(self, tau: torch.Tensor) -> torch.Tensor:
         """Maps tau (uniform-in-difficulty) to the raw interpolation time t
@@ -91,3 +98,46 @@ class TimeReparam:
         tau = self._t_to_alpha(t.detach().cpu().double().numpy())
         tau = np.clip(tau, 0.0, 1.0)
         return torch.from_numpy(tau).to(device=device, dtype=dtype)
+
+    def build_mixed_grid(self, alpha: float, num_flow_steps: int) -> torch.Tensor:
+        """P12's `mixed_physical_flm` step-placement schedule (inference-time
+        only -- NOT a training schedule, NOT the per-step network-time
+        conditioning, which always remains the ORIGINAL `t_to_tau(t)`
+        regardless of `alpha`): defines
+
+            tau_alpha(t) = (1 - alpha) * t + alpha * alpha(t, V)
+
+        a convex combination of the identity map (alpha=0, pure physical
+        time -- "uniform_physical") and the exact alpha(t,V) curve (alpha=1,
+        "flm_decoding_error"'s own step-placement principle), then returns
+        the `num_flow_steps + 1` physical times `t_n` such that
+        `tau_alpha(t_n) = n / num_flow_steps` for `n = 0 .. num_flow_steps`
+        (i.e. steps uniform in tau_alpha-space, inverted back to physical
+        time). `tau_alpha` is strictly increasing for any alpha in [0, 1]
+        (a convex combination of two non-decreasing functions where the
+        `(1-alpha)*t` term has strictly positive slope for alpha<1, and
+        alpha(t,V) is itself already strictly increasing by construction --
+        see `compute_alpha_exact`'s `+= (t-1)*1e-10` trick -- so the sum is
+        strictly increasing at alpha=1 too), so `numpy.interp` against the
+        dense LUT is a valid inverse. Results are cached per `(alpha,
+        num_flow_steps)` since this is a pure function of those two inputs.
+
+        Callers must use `alpha=0.0`/`alpha=1.0` ONLY for intermediate
+        values that are not exactly 0 or 1 -- `SetFlow._build_time_grid`
+        dispatches alpha=0/alpha=1 to the exact `uniform_physical`/
+        `flm_decoding_error` branches instead of this numerical inversion,
+        for exact (not just numerically-close) parity.
+        """
+        if not (0.0 <= alpha <= 1.0):
+            raise ValueError(f"mix_alpha must lie in [0, 1], got {alpha!r}.")
+        cache_key = (float(alpha), int(num_flow_steps))
+        if cache_key in self._mixed_grid_cache:
+            return self._mixed_grid_cache[cache_key]
+        tau_alpha_dense = (1.0 - alpha) * self._t_grid_dense + alpha * self._alpha_grid_dense
+        targets = np.linspace(0.0, 1.0, num_flow_steps + 1)
+        t_grid = np.interp(targets, tau_alpha_dense, self._t_grid_dense)
+        t_grid[0] = 0.0
+        t_grid[-1] = 1.0
+        result = torch.from_numpy(t_grid).float()
+        self._mixed_grid_cache[cache_key] = result
+        return result
