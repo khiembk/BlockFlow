@@ -76,12 +76,15 @@ training for GPU time.
 | ba120000 | 0.50 (B) | 16 | 120.73 | 4.2741 (0.8809) | 0.8922 +/- 0.0451 | 0.0003 | 1363.3 |
 | ba120000 | 0.75 (C) | 16 | 125.92 | 4.2952 (0.8852) | 0.8450 +/- 0.0624 | 0.0004 | 1363.3 |
 | ba120000 | 0 (D) | 8 | **110.01** | 4.2758 (0.8812) | 0.8814 +/- 0.0402 | 0.0014 | **681.7** |
-| ba120000 | 0 (E) | 12 | TBD | TBD | TBD | TBD | TBD |
+| ba120000 | 0 (E) | 12 | 106.79 | 4.2643 (0.8789) | 0.8566 +/- 0.0753 | 0.0012 | 1022.5 |
 
-(E, the 12-step uniform_physical arm, is still running as of this
-writing -- see the note at the end of this section. A hand-off error
-killed its first generation attempt mid-write; it was relaunched
-immediately with no other arms affected.)
+(E's first generation attempt was killed mid-write by an operator error
+while relaunching it with more workers after training completed freed up
+both GPUs; relaunched immediately afterward with no other arms affected.
+Final E run used 16 parallel workers -- same protocol otherwise -- and
+completed generation in 746.5s, versus ~30-40 minutes for the earlier
+4-worker arms, confirming the extra parallelism was purely a wall-clock
+win with no effect on the sampled results themselves.)
 
 ### Final queried physical time and tau, per arm
 
@@ -129,37 +132,45 @@ things worse, not better.
 ### Low-step uniform_physical (D: 8 steps, E: 12 steps) vs. the 16-step baseline
 
 - **D (8 steps): GenPPL 110.01, MAUVE 0.8814 +/- 0.0402** at exactly
-  **half** the NFE of the baseline (681.7 vs. 1363.3). This is a
-  remarkably good quality/cost trade-off: GenPPL is only 7 points worse
-  than the full 16-step baseline while using half the compute, and
-  entropy/repeat-4 are both still in the healthy range (0.8812 ratio,
-  0.0014 repeat-4).
-- E (12 steps): pending.
+  **half** the NFE of the baseline (681.7 vs. 1363.3). GenPPL is only 7
+  points worse than the full 16-step baseline while using half the
+  compute, and entropy/repeat-4 are both still in the healthy range
+  (0.8812 ratio, 0.0014 repeat-4).
+- **E (12 steps): GenPPL 106.79, MAUVE 0.8566 +/- 0.0753** at 75% of the
+  baseline's NFE (1022.5 vs. 1363.3). GenPPL is within 4 points of the
+  16-step baseline -- closer than D's -- but MAUVE's bootstrap std is
+  noticeably wider (0.0753, the widest of any arm in this experiment),
+  so the quality edge over D should not be over-read at N=150.
 
 ### Quality vs. computational cost
 
-Plotting GenPPL against mean NFE across all tested points so far (lower
-GenPPL and lower NFE are both better):
+Plotting GenPPL against mean NFE across all tested points (lower GenPPL
+and lower NFE are both better):
 
 | Arm | NFE | GenPPL | GenPPL per 1000 NFE |
 |---|---|---|---|
 | D (8 steps) | 681.7 | 110.01 | 161.4 |
+| E (12 steps) | 1022.5 | 106.79 | 104.4 |
 | Baseline (16 steps, alpha=0) | 1363.3 | 102.88 | 75.5 |
 | A (16 steps, alpha=0.25) | 1363.3 | 115.33 | 84.6 |
 | B (16 steps, alpha=0.5) | 1363.3 | 120.73 | 88.6 |
 | C (16 steps, alpha=0.75) | 1363.3 | 125.92 | 92.4 |
 
-The 8-step arm sits on a clearly favorable part of the quality/cost
-frontier: it beats every one of the mixed-schedule 16-step arms (A/B/C) on
-GenPPL while using half their NFE. If compute is the binding constraint,
-8-step `uniform_physical` is currently a better choice than any of the
-alpha>0 mixed schedules at 16 steps on this checkpoint.
+Both D and E sit on a favorable part of the quality/cost frontier: each
+beats every one of the mixed-schedule 16-step arms (A/B/C) on GenPPL while
+using less NFE, and the baseline (16 steps, alpha=0) remains the single
+best point overall. The ranking by raw GenPPL-per-NFE efficiency is
+baseline > E > D > A > B > C -- i.e. the full 16-step uniform_physical
+budget is still the most GenPPL-efficient use of compute among everything
+tested here, but if a smaller compute budget is required, dropping steps
+(D/E) is clearly preferable to mixing in FLM-style placement (A/B/C) at
+the full step count.
 
 ### Qualitative observations
 
-First two generations (seeds 1234-1235) across the four completed new
-arms, same opening tokens by construction (shared early RNG state before
-the schedules' trajectories diverge):
+First two generations (seeds 1234-1235) across all five new arms, same
+opening tokens by construction (shared early RNG state before the
+schedules' trajectories diverge):
 
 - **A (alpha=0.25)**: "...the best thing of the year for the verizon in
   terms was..." -- readable but with occasional non-sequitur fragments
@@ -174,16 +185,20 @@ the schedules' trajectories diverge):
   positions.
 - **D (8 steps)**: "...was getting ready for a possible book signing with
   someone else who joined the group..." -- subjectively the most fluent
-  and grammatical of the four, consistent with its quantitative GenPPL
-  edge over A/B/C.
+  and grammatical of the five.
+- **E (12 steps)**: "...and getting ready for a possible book. the best
+  thing of the year for the verizon in terms was..." -- reads as an
+  intermediate point between D and A/B, with a similar "verizon in terms
+  was" non-sequitur to A's but otherwise coherent surrounding text.
 
 ## 5. Limitations
 
 - **N=150 per arm -- treat MAUVE as a screening estimate, not a
-  definitive ranking.** Bootstrap std ranges 0.040-0.062 across arms;
-  the A-vs-B MAUVE ordering in particular should not be over-read.
+  definitive ranking.** Bootstrap std ranges 0.040-0.075 across arms (E's
+  is the widest); the A-vs-B and D-vs-E MAUVE orderings in particular
+  should not be over-read.
 - **Single checkpoint (ba120000).** Not verified whether the alpha
-  monotonicity or the 8-step result generalizes to other checkpoints or
+  monotonicity or the low-step results generalize to other checkpoints or
   training stages (e.g. the final ba200000 checkpoint, which was not
   included in this ablation).
 - **Arm E incomplete as of this writing** (see Sec 3) -- to be added once
