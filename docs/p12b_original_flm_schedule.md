@@ -65,7 +65,9 @@ training.
 | Uniform physical (existing) | 16 | **102.88** | 4.2656 (0.8791) | **0.9332 +/- 0.0489** | 0.0010 | 1363.3 |
 | Original FLM | 16 | 137.74 | 4.3057 (0.8874) | 0.8519 +/- 0.0714 | 0.0001 | 1363.3 |
 | Original FLM | 32 | 135.28 | 4.2815 (0.8824) | 0.8066 +/- 0.0131 | -- | 2726.6 |
-| Original FLM | 64 | **125.98** | 4.2754 (0.8811) | 0.7095 +/- 0.0867 | 0.0005 | 5453.2 |
+| Original FLM | 64 | 125.98 | 4.2754 (0.8811) | 0.7095 +/- 0.0867 | 0.0005 | 5453.2 |
+| Original FLM | 128 | 124.76 | 4.2730 (0.8898) | 0.8365 +/- 0.0645 | 0.0008 | 10906.5 |
+| Original FLM | 256 | **118.99** | 4.2697 (0.8892) | 0.8965 +/- 0.0473 | 0.0009 | 21812.9 |
 
 (The 32-step arm's repeat-4 was not separately recorded at the time it was
 generated during P12a; not recomputed here to avoid touching that file,
@@ -99,24 +101,33 @@ schedules respond so differently to more steps.
   spending more compute, at exactly the kind of NFE scaling where
   `uniform_physical` instead collapsed (102.88 -> 166.12 at just 32
   steps, see `docs/larger_steps_worst.md`/`docs/euler_grid_regression_diagnostic.md`).
-- **But MAUVE gets steadily WORSE with more FLM steps**: 0.8519 -> 0.8066
-  -> 0.7095. This is a genuine divergence between the two quality signals
-  under this schedule -- GenPPL (an external LM's view of local fluency)
-  and MAUVE (a distributional-similarity view) disagree on direction as
-  FLM step count grows. Under `uniform_physical`, by contrast, GenPPL and
-  MAUVE moved in the SAME (negative) direction together at 32 steps, so
-  this decoupling is specific to the FLM schedule, not a general property
-  of adding more steps.
-- **Entropy is roughly flat and slightly declining** (0.8874 -> 0.8824 ->
-  0.8811 ratio) -- consistent with the model becoming marginally more
-  "decisive"/less diffuse as it's given more refinement budget under this
-  schedule, which tracks the GenPPL improvement more than the MAUVE
-  decline.
-- At every step count tested, `uniform_physical` at 16 steps alone
-  (102.88 GenPPL, 0.9332 MAUVE) still beats every original-FLM arm on both
-  metrics simultaneously -- FLM improving with steps narrows but does not
-  close the gap to `uniform_physical`'s existing 16-step result within
-  the range tested (16-64 steps).
+- **MAUVE dips then recovers, it does not monotonically worsen**: 0.8519
+  -> 0.8066 -> 0.7095 -> 0.8365 -> 0.8965 at 16/32/64/128/256 steps. The
+  16-64 step trend (reported above as "steadily worse") turns out, with
+  the 128/256-step extension, to be the front half of a U-shape rather
+  than a steady decline -- by 256 steps MAUVE has recovered past its own
+  16-step value and is closing in on `uniform_physical`'s 16-step MAUVE
+  (0.9332). GenPPL keeps improving monotonically across the same range
+  (137.74 -> 135.28 -> 125.98 -> 124.76 -> 118.99), so the two metrics
+  are not simply moving in opposite directions throughout -- they
+  diverge in the 16-64 step range specifically, then both improve
+  together from 64 steps onward. This is a different (and more
+  interesting) picture than "GenPPL up, MAUVE down" and suggests the
+  64-step point is closer to a local worst-case for FLM's distributional
+  match than a stable trend.
+- **Entropy is roughly flat across the whole range** (0.8874 -> 0.8824 ->
+  0.8811 -> 0.8898 -> 0.8892 ratio at 16/32/64/128/256 steps) -- a dip
+  then recovery mirroring MAUVE's own U-shape rather than a monotonic
+  trend in either direction, and in all cases close to
+  `uniform_physical`'s own 16-step entropy ratio (0.8791). Entropy does
+  not explain the GenPPL/MAUVE divergence at 32-64 steps -- it stays
+  essentially unchanged while the other two metrics move substantially.
+- At every step count tested, including the 128/256-step extension,
+  `uniform_physical` at 16 steps alone (102.88 GenPPL, 0.9332 MAUVE)
+  still beats every original-FLM arm on both metrics simultaneously --
+  FLM improving with steps narrows but does not close the gap to
+  `uniform_physical`'s existing 16-step result anywhere in the range
+  tested (16-256 steps), even at 16x the NFE.
 
 ### Quality vs. computational cost
 
@@ -126,12 +137,15 @@ schedules respond so differently to more steps.
 | Original FLM, 16 steps | 1363.3 | 137.74 | 101.0 |
 | Original FLM, 32 steps | 2726.6 | 135.28 | 49.6 |
 | Original FLM, 64 steps | 5453.2 | 125.98 | 23.1 |
+| Original FLM, 128 steps | 10906.5 | 124.76 | 11.4 |
+| Original FLM, 256 steps | 21812.9 | 118.99 | 5.5 |
 
 At matched NFE (1363.3, 16 steps each), `uniform_physical` is both cheaper
-in effect and better in quality than FLM -- FLM needs 4x the compute
-(64 vs. 16 steps) just to close part of the GenPPL gap, and even then
-doesn't fully close it, while its MAUVE keeps getting worse over that same
-range. Spending more compute under FLM is a worse trade than simply using
+in effect and better in quality than FLM. Pushed all the way to 256 steps
+(16x the compute of `uniform_physical`'s 16-step default), FLM still
+trails on both GenPPL (118.99 vs. 102.88) and MAUVE (0.8965 vs. 0.9332),
+with steeply diminishing GenPPL-per-NFE returns (101.0 -> 5.5 from 16 to
+256 steps). Spending more compute under FLM never overtakes simply using
 `uniform_physical` at its existing, far cheaper, 16-step default.
 
 ### Grammar and coherence (qualitative)
