@@ -1,0 +1,2 @@
+_target_: src.datasets.preprocessed_dataset.load_preprocessed_dataset
+dataset_path: '${oc.env:DATA_DIR}/owt_train_bs128_packed_setflow.dat'
