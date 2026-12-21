@@ -21,7 +21,7 @@ from scripts.eval.generate_samples_blockflow import (
     load_composer_checkpoint_into_model,
 )
 from scripts.eval.token_diversity import token_diversity_diagnostics
-from scripts.utils import register_useful_resolvers
+from scripts.utils import maybe_add_missing_special_tokens, register_useful_resolvers
 from src.denoiser.setflow import SetFlow, _build_time_grid
 
 register_useful_resolvers()
@@ -48,6 +48,83 @@ def resolve_tokenizer_name(explicit_tokenizer: str | None, config_path: str) -> 
     return cfg.tokenizer.pretrained_model_name_or_path
 
 
+def resolve_and_validate_tokenizer(tokenizer_name: str, config_path: str):
+    """P13a: training loads its tokenizer via
+    `maybe_add_missing_special_tokens(AutoTokenizer.from_pretrained(...))`
+    (`scripts/composer_scripts/train_discrete_denoiser.py`), which for
+    GPT-2 grows the effective vocabulary from 50257 to 50258 (registering
+    `<|fim_middle|>` as `mask_token_id=50257`) -- raw, unregistered
+    `AutoTokenizer.from_pretrained("gpt2")` silently DROPS id 50257 when
+    decoding (`tokenizer.decode([50257]) == ""`, no error), which would
+    silently corrupt any generated sample containing that id. Every eval
+    entry point must apply the SAME registration the training run used,
+    not a bare tokenizer load.
+
+    Returns `(tokenizer, model_special_ids)` where `model_special_ids` is
+    the checkpoint's own ACTUAL resolved special-id set -- `SetFlowConfig`
+    (src/denoiser/setflow.py) overrides bos/eos from cls_token_id/
+    sep_token_id for BERT-family tokenizers (so the model's real
+    bos_token_id/eos_token_id are 101/102, not `tokenization_config`'s own
+    pre-override generic resolution of 102/102) -- so this instantiates
+    the actual `SetFlowConfig` from the saved config (cheap: no weights, no
+    GPU) rather than reading the raw `tokenization_config` dict directly,
+    to validate against the TRUE operative ids the model uses, not an
+    intermediate value. The freshly-registered tokenizer is asserted to
+    agree with it exactly (vocab size + every special id), so a stale/
+    mismatched tokenizer argument fails loudly here rather than silently
+    mis-decoding downstream.
+    """
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+    tokenizer = maybe_add_missing_special_tokens(tokenizer)
+
+    cfg = OmegaConf.load(config_path)
+    model_config = hydra.utils.instantiate(cfg.model.config, _recursive_=False)
+    model_special_ids = {
+        "vocab_size": model_config.vocab_size,
+        "bos_token_id": model_config.bos_token_id,
+        "eos_token_id": model_config.eos_token_id,
+        "pad_token_id": model_config.pad_token_id,
+        "mask_token_id": model_config.mask_token_id,
+    }
+
+    mismatches = []
+    if len(tokenizer) != model_special_ids["vocab_size"]:
+        mismatches.append(
+            f"vocab_size: eval tokenizer len(tokenizer)={len(tokenizer)} != "
+            f"checkpoint's resolved model vocab_size="
+            f"{model_special_ids['vocab_size']}"
+        )
+    for key in ("bos_token_id", "eos_token_id", "pad_token_id", "mask_token_id"):
+        eval_value = getattr(tokenizer, key, None)
+        saved_value = model_special_ids.get(key)
+        # bos/eos are resolved through SetFlowConfig's own cls/sep-aware
+        # priority (src/denoiser/setflow.py), not read directly off the
+        # tokenizer -- a plain tokenizer attribute won't match for
+        # BERT-family runs (tokenizer.bos_token_id is the generic
+        # (cls==sep)-aliased value, not SetFlowConfig's cls-preferring
+        # 101). Compare the tokenizer's own cls/sep-aware resolution
+        # instead, mirroring SetFlowConfig's exact priority.
+        if key in ("bos_token_id", "eos_token_id"):
+            cls_id = getattr(tokenizer, "cls_token_id", None)
+            sep_id = getattr(tokenizer, "sep_token_id", None)
+            if cls_id is not None and sep_id is not None:
+                eval_value = cls_id if key == "bos_token_id" else sep_id
+        if eval_value != saved_value:
+            mismatches.append(
+                f"{key}: eval tokenizer={eval_value!r} != checkpoint's "
+                f"resolved model={saved_value!r}"
+            )
+    if mismatches:
+        raise ValueError(
+            f"Resolved tokenizer {tokenizer_name!r} does not match the "
+            f"checkpoint's own resolved model config at {config_path!r} "
+            f"-- refusing to decode with a mismatched tokenizer (this is "
+            f"exactly the silent-wrong-vocabulary-decode failure mode this "
+            f"check exists to catch): " + "; ".join(mismatches)
+        )
+    return tokenizer, model_special_ids
+
+
 def resolve_special_ids(tokenizer) -> set[int]:
     """BERT-family tokenizers' genuine start/delimiter distinction lives in
     cls_token_id/sep_token_id (bos_token_id/eos_token_id are None on a raw,
@@ -55,7 +132,11 @@ def resolve_special_ids(tokenizer) -> set[int]:
     all, but DO have a real bos_token_id/eos_token_id (both 50256) -- prefer
     cls/sep when the tokenizer actually has that distinction, else fall
     back to bos/eos. Mirrors `SetFlowConfig`'s own bos/eos resolution
-    priority (src/denoiser/setflow.py)."""
+    priority (src/denoiser/setflow.py). P13a: also includes mask_token_id
+    (and any other registered special id) -- a generated MASK id is just as
+    much a "special token that leaked into output" as a stray BOS/EOS/PAD
+    would be, and must be visible in diagnostics, not silently folded into
+    "just another vocabulary token"."""
     cls_id = getattr(tokenizer, "cls_token_id", None)
     sep_id = getattr(tokenizer, "sep_token_id", None)
     if cls_id is not None and sep_id is not None:
@@ -66,6 +147,7 @@ def resolve_special_ids(tokenizer) -> set[int]:
             getattr(tokenizer, "eos_token_id", None),
         }
     ids.add(getattr(tokenizer, "pad_token_id", None))
+    ids.add(getattr(tokenizer, "mask_token_id", None))
     return {i for i in ids if i is not None}
 
 
@@ -131,11 +213,27 @@ def _generate_one(
     )
     raw_ids = seq.sequences[0].tolist()
     continuation_ids = raw_ids[1:]
+    # P13a: raw samples must carry every one of the model's canvas
+    # positions (including BOS) -- never silently truncated/padded.
+    assert len(raw_ids) == model.length, (
+        f"generated sequence has {len(raw_ids)} raw ids, expected exactly "
+        f"model.length={model.length} (including BOS)."
+    )
     text = tokenizer.decode(continuation_ids, skip_special_tokens=True)
     diagnostics = token_diversity_diagnostics(
         raw_full_ids=raw_ids,
         seed_len=1,
         special_ids=resolve_special_ids(tokenizer),
+    )
+    mask_id = getattr(tokenizer, "mask_token_id", None)
+    # P13a: MASK ids are never suppressed/resampled/replaced -- just
+    # reported, so a model that's still prone to emitting its own mask
+    # token (a training artifact, not an eval artifact) is visible rather
+    # than hidden by silently patching the output.
+    diagnostics["mask_id_fraction_in_continuation"] = (
+        (sum(1 for t in continuation_ids if t == mask_id) / len(continuation_ids))
+        if mask_id is not None and continuation_ids
+        else 0.0
     )
     return {
         "seed": seed,
@@ -193,7 +291,7 @@ def _worker_generate_shard(args: tuple) -> list[dict]:
         mix_alpha,
     ) = args
     device = torch.device(device_str)
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+    tokenizer, _ = resolve_and_validate_tokenizer(tokenizer_name, config_path)
     model, _ = load_setflow_checkpoint(checkpoint_path, config_path, tokenizer, device)
     return [
         _generate_one(model, tokenizer, seed, planner, num_flow_steps, device, time_schedule, mix_alpha)
@@ -327,6 +425,9 @@ def main():
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     tokenizer_name = resolve_tokenizer_name(args.tokenizer, args.config_path)
+    tokenizer, model_special_ids = resolve_and_validate_tokenizer(
+        tokenizer_name, args.config_path
+    )
 
     if args.num_workers > 1:
         records, elapsed = generate_samples_setflow_parallel(
@@ -342,12 +443,10 @@ def main():
             time_schedule=args.time_schedule,
             mix_alpha=args.mix_alpha,
         )
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
         model, metadata = load_setflow_checkpoint(
             args.checkpoint_path, args.config_path, tokenizer, device
         )
     else:
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
         model, metadata = load_setflow_checkpoint(
             args.checkpoint_path, args.config_path, tokenizer, device
         )
@@ -381,6 +480,17 @@ def main():
             "num_samples_attempted": len(records),
             "num_empty_decoded": num_empty,
             "tokenizer": tokenizer_name,
+            "tokenizer_vocab_size": model_special_ids["vocab_size"],
+            "tokenizer_bos_token_id": model_special_ids.get("bos_token_id"),
+            "tokenizer_eos_token_id": model_special_ids.get("eos_token_id"),
+            "tokenizer_pad_token_id": model_special_ids.get("pad_token_id"),
+            "tokenizer_mask_token_id": model_special_ids.get("mask_token_id"),
+            "mean_mask_id_fraction": (
+                sum(r["diagnostics"]["mask_id_fraction_in_continuation"] for r in records)
+                / len(records)
+                if records
+                else None
+            ),
             "planner": args.planner,
             "num_flow_steps": effective_num_flow_steps,
             "time_schedule": args.time_schedule,

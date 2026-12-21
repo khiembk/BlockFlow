@@ -376,7 +376,21 @@ def maybe_add_missing_special_tokens(
     return tokenizer
 
 
+_RESOLVERS_REGISTERED = False
+
+
 def register_useful_resolvers() -> None:
+    # P13a: multiple eval entry points (generate_samples_setflow.py,
+    # compute_gen_ppl_flm.py, ...) each call this at import time so they
+    # can independently resolve a checkpoint's saved
+    # `tokenization_config` -- OmegaConf's `register_new_resolver` raises
+    # if the same name is registered twice in one process, so make this
+    # idempotent rather than requiring every caller to coordinate who
+    # calls it first.
+    global _RESOLVERS_REGISTERED
+    if _RESOLVERS_REGISTERED:
+        return
+    _RESOLVERS_REGISTERED = True
     OmegaConf.register_new_resolver("cwd", os.getcwd)
     OmegaConf.register_new_resolver("eval", eval)
     OmegaConf.register_new_resolver("div_up", lambda x, y: (x + y - 1) // y)

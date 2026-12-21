@@ -1,12 +1,25 @@
 #!/usr/bin/env python
-"""Periodic milestone watcher for the SetFlow P9 100k run (Sec 8.2/8.3):
-enumerates all ten 10k-multiple targets after each checkpoint save completes,
-generates 150 fixed-length samples + scores gen_ppl at each, resumes any
-pending/interrupted targets, and writes results atomically. Reuses the
-generic (non-BlockFlow-specific) checkpoint-discovery/manifest helpers from
-`periodic_real_checkpoint_eval.py` rather than duplicating them.
+"""Periodic milestone watcher for SetFlow training runs (P9/P11/P13):
+enumerates all `eval_every`-multiple targets after each checkpoint save
+completes, generates `num_samples` fixed-length samples ONCE per checkpoint
+and reuses those same raw IDs/decoded text for every requested metric (FLM-
+compatible GenPPL, clean/diagnostic GenPPL, raw entropy/repetition, MAUVE,
+actual NFE), resumes any pending/interrupted targets, and writes results
+atomically. Reuses the generic (non-BlockFlow-specific) checkpoint-
+discovery/manifest helpers from `periodic_real_checkpoint_eval.py` rather
+than duplicating them.
+
+P13a: a checkpoint is only ever marked `"status": "completed"` once every
+metric that was actually requested succeeded -- a failed/unavailable metric
+is recorded explicitly (its own sub-status + log tail), never silently
+dropped or treated as "good enough". The manifest/output paths default to
+the run's OWN directory (not a shared `results/p9/manifest.json`), and a
+`run_identity` fingerprint is checked on every invocation so a manifest
+accidentally pointed at a DIFFERENT run/config/sampler/tokenizer can't be
+silently treated as already covering the current run's targets.
 """
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -29,15 +42,53 @@ from scripts.eval.periodic_real_checkpoint_eval import (
 del extract_batch_number  # re-exported only for callers that want it directly
 
 
-def resolve_source_tokenizer_and_length(config_path: Path) -> tuple[str, int]:
-    """P13: the GenPPL subprocess call used to hardcode `--max-length 128`
-    unconditionally (correct for LM1B/BERT, silently wrong for any other
-    run) with no `--source-tokenizer` passed at all (silently defaulting to
-    `compute_gen_ppl_flm.py`'s own `bert-base-uncased` default). Resolve
-    both from the run's own saved config instead, mirroring
-    `generate_samples_setflow.resolve_tokenizer_name`."""
+def resolve_run_config(config_path: Path) -> dict:
+    """P13a: resolve everything the eval pipeline needs to stay config-
+    driven in ONE place -- source tokenizer, model length (for GenPPL
+    retokenization), and the run's own held-out eval dataset path (reused
+    as the MAUVE reference corpus: it's exactly the right held-out split
+    for whichever dataset this run trained on, LM1B or OWT, with no new
+    CLI flag needed)."""
     cfg = OmegaConf.load(config_path)
-    return cfg.tokenizer.pretrained_model_name_or_path, int(cfg.model.config.length)
+    return {
+        "source_tokenizer": cfg.tokenizer.pretrained_model_name_or_path,
+        "model_length": int(cfg.model.config.length),
+        "eval_dataset_path": cfg.eval_dataset.dataset_path,
+    }
+
+
+def compute_run_identity(
+    run_dir: Path,
+    config_path: Path,
+    num_samples: int,
+    base_seed: int,
+    num_flow_steps: int,
+    planner: str,
+    time_schedule: str,
+    run_config: dict,
+) -> dict:
+    """P13a: "verify manifest identity (run/config/checkpoint, sampler,
+    tokenizer, length, sample count and reference settings) before
+    skipping completed evaluations." Captures everything that would make a
+    previously-"completed" result NOT actually answer the CURRENT
+    invocation's question (e.g. a different --num-samples, a different
+    --time-schedule, or -- the actual failure mode this guards against --
+    a manifest path accidentally shared across two unrelated runs)."""
+    config_text = Path(config_path).read_text()
+    config_hash = hashlib.sha256(config_text.encode("utf-8")).hexdigest()
+    return {
+        "run_dir": str(run_dir),
+        "config_path": str(config_path),
+        "config_hash": config_hash,
+        "num_samples": num_samples,
+        "base_seed": base_seed,
+        "num_flow_steps": num_flow_steps,
+        "planner": planner,
+        "time_schedule": time_schedule,
+        "source_tokenizer": run_config["source_tokenizer"],
+        "model_length": run_config["model_length"],
+        "eval_dataset_path": run_config["eval_dataset_path"],
+    }
 
 
 def evaluate_checkpoint(
@@ -50,6 +101,7 @@ def evaluate_checkpoint(
     planner: str,
     num_workers: int = 1,
     time_schedule: str = "uniform_physical",
+    mauve_reference_dir: Path | None = None,
 ) -> dict:
     eval_dir = run_dir / "eval" / f"step_{batch:07d}"
     eval_dir.mkdir(parents=True, exist_ok=True)
@@ -65,30 +117,23 @@ def evaluate_checkpoint(
                 f"No resolved config found for {run_dir} (looked for "
                 f"{run_dir / 'resolved_config.yaml'} and {hydra_config})."
             )
+    run_config = resolve_run_config(config_path)
 
+    # --- Step 1: generate ONCE, reuse for every metric below. ---
     samples_path = eval_dir / "samples.json"
     gen_log = eval_dir / "generate.log"
     gen_cmd = [
         sys.executable,
         str(REPO_ROOT / "scripts" / "eval" / "generate_samples_setflow.py"),
-        "--checkpoint-path",
-        str(checkpoint_path),
-        "--config-path",
-        str(config_path),
-        "--output-path",
-        str(samples_path),
-        "--num-samples",
-        str(num_samples),
-        "--base-seed",
-        str(base_seed),
-        "--num-flow-steps",
-        str(num_flow_steps),
-        "--planner",
-        planner,
-        "--num-workers",
-        str(num_workers),
-        "--time-schedule",
-        time_schedule,
+        "--checkpoint-path", str(checkpoint_path),
+        "--config-path", str(config_path),
+        "--output-path", str(samples_path),
+        "--num-samples", str(num_samples),
+        "--base-seed", str(base_seed),
+        "--num-flow-steps", str(num_flow_steps),
+        "--planner", planner,
+        "--num-workers", str(num_workers),
+        "--time-schedule", time_schedule,
     ]
     gen_rc, gen_log_tail = run_subprocess(gen_cmd, gen_log)
 
@@ -99,50 +144,125 @@ def evaluate_checkpoint(
         "samples_path": str(samples_path),
         "generate_returncode": gen_rc,
         "generate_log_tail": gen_log_tail,
+        "metrics_status": {"generate": "ok" if gen_rc == 0 else "failed"},
         "status": "failed" if gen_rc != 0 else "generated",
     }
     if gen_rc != 0:
         return result
+    if samples_path.exists():
+        result["samples_metadata"] = json.loads(samples_path.read_text()).get("metadata")
 
-    # P10: the FLM-compatible GenPPL (scripts/eval/compute_gen_ppl_flm.py,
-    # matching the official FLM/ELF evaluator protocol exactly) is now the
-    # ONLY/default GenPPL computed for SetFlow milestones -- the older,
-    # differently-decoded `compute_gen_ppl.py` implementation is retired
-    # from this pipeline (it remains in place for the unrelated
-    # AdaptiveBlockFlow pipeline in `periodic_real_checkpoint_eval.py`,
-    # which still depends on it).
-    source_tokenizer, model_length = resolve_source_tokenizer_and_length(config_path)
+    # --- Step 2: FLM-compatible GenPPL (primary, paper-comparison metric). ---
     ppl_path = eval_dir / "ppl.json"
     ppl_log = eval_dir / "gen_ppl.log"
     ppl_cmd = [
         sys.executable,
         str(REPO_ROOT / "scripts" / "eval" / "compute_gen_ppl_flm.py"),
-        "--samples-path",
-        str(samples_path),
-        "--output-path",
-        str(ppl_path),
-        "--eval-model-name",
-        "gpt2-large",
-        "--source-tokenizer",
-        source_tokenizer,
-        "--max-length",
-        str(model_length),
+        "--samples-path", str(samples_path),
+        "--output-path", str(ppl_path),
+        "--eval-model-name", "gpt2-large",
+        "--source-tokenizer", run_config["source_tokenizer"],
+        "--config-path", str(config_path),
+        "--max-length", str(run_config["model_length"]),
     ]
     ppl_rc, ppl_log_tail = run_subprocess(ppl_cmd, ppl_log)
     result["ppl_path"] = str(ppl_path)
     result["gen_ppl_returncode"] = ppl_rc
     result["gen_ppl_log_tail"] = ppl_log_tail
-    result["status"] = "completed" if ppl_rc == 0 else "generated_ppl_failed"
+    result["metrics_status"]["gen_ppl_flm_compatible"] = "ok" if ppl_rc == 0 else "failed"
     if ppl_path.exists():
         ppl_summary = json.loads(ppl_path.read_text())
         ppl_summary["gen_ppl"] = ppl_summary.pop("gen_ppl_flm_compatible")
         if "mean_nll_flm_compatible" in ppl_summary:
             ppl_summary["mean_nll"] = ppl_summary.pop("mean_nll_flm_compatible")
         result["ppl_summary"] = ppl_summary
+
+    # --- Step 3: clean/diagnostic GenPPL (separately labeled, never
+    # substituted for the FLM-compatible metric). Scores the already-
+    # clean-decoded "samples" text one sample at a time (no batching -> no
+    # padding at all, which trivially satisfies "use actual attention
+    # masks for padding"'s intent of never letting padding contaminate the
+    # loss, via the simpler mechanism of never padding in the first place).
+    clean_ppl_path = eval_dir / "ppl_clean.json"
+    clean_ppl_log = eval_dir / "gen_ppl_clean.log"
+    clean_ppl_cmd = [
+        sys.executable,
+        str(REPO_ROOT / "scripts" / "eval" / "compute_gen_ppl.py"),
+        "--samples-path", str(samples_path),
+        "--output-path", str(clean_ppl_path),
+        "--model-name", "gpt2-large",
+    ]
+    clean_ppl_rc, clean_ppl_log_tail = run_subprocess(clean_ppl_cmd, clean_ppl_log)
+    result["clean_ppl_path"] = str(clean_ppl_path)
+    result["clean_ppl_returncode"] = clean_ppl_rc
+    result["clean_ppl_log_tail"] = clean_ppl_log_tail
+    result["metrics_status"]["gen_ppl_clean"] = "ok" if clean_ppl_rc == 0 else "failed"
+    if clean_ppl_path.exists():
+        clean_summary = json.loads(clean_ppl_path.read_text())
+        result["clean_ppl_summary"] = {
+            k: v for k, v in clean_summary.items() if k != "per_sample_nll"
+        }
+
+    # --- Step 4: raw entropy/repetition -- aggregated from the diagnostics
+    # generate_samples_setflow.py already computed per-record, NOT
+    # recomputed here (same raw IDs reused, per the task's own
+    # instruction). ---
     if samples_path.exists():
-        result["samples_metadata"] = json.loads(samples_path.read_text()).get(
-            "metadata"
-        )
+        records = json.loads(samples_path.read_text())["records"]
+        n = len(records) or 1
+        result["entropy_repetition_summary"] = {
+            "mean_entropy_nats_raw_full_sequence": sum(
+                r["diagnostics"]["views"]["raw_full_sequence"]["entropy_nats"] for r in records
+            ) / n,
+            "mean_entropy_ratio_raw_full_sequence": sum(
+                r["diagnostics"]["views"]["raw_full_sequence"]["ratio"] for r in records
+            ) / n,
+            "mean_repeated_unigram_fraction": sum(
+                r["diagnostics"]["repeated_unigram_fraction"] for r in records
+            ) / n,
+            "mean_repeated_4gram_fraction": sum(
+                r["diagnostics"]["repeated_4gram_fraction"] for r in records
+            ) / n,
+            "mean_mask_id_fraction": sum(
+                r["diagnostics"].get("mask_id_fraction_in_continuation", 0.0) for r in records
+            ) / n,
+        }
+        result["metrics_status"]["entropy_repetition"] = "ok"
+    else:
+        result["metrics_status"]["entropy_repetition"] = "failed"
+
+    # --- Step 5: MAUVE, against this run's OWN held-out eval split
+    # (`cfg.eval_dataset.dataset_path`) -- never an LM1B/legacy reference
+    # for an OWT run or vice versa; validated by
+    # robust_mauve_bootstrap.py's own reference-identity check regardless.
+    mauve_dir = mauve_reference_dir or (run_dir / "mauve")
+    mauve_dir.mkdir(parents=True, exist_ok=True)
+    mauve_label = f"ba{batch}"
+    mauve_log = eval_dir / "mauve.log"
+    mauve_cmd = [
+        sys.executable,
+        str(REPO_ROOT / "scripts" / "eval" / "robust_mauve_bootstrap.py"),
+        "--input", f"{mauve_label}={samples_path}",
+        "--output-dir", str(mauve_dir),
+        "--dataset-path", run_config["eval_dataset_path"],
+        "--reference-subsets-json", str(mauve_dir / f"reference_{num_samples}.json"),
+        "--tokenizer", run_config["source_tokenizer"],
+        "--reference-size", str(num_samples),
+        "--num-subsets", "5",
+        "--device-id", "0",
+    ]
+    mauve_rc, mauve_log_tail = run_subprocess(mauve_cmd, mauve_log)
+    result["mauve_log_tail"] = mauve_log_tail
+    result["metrics_status"]["mauve"] = "ok" if mauve_rc == 0 else "failed"
+    mauve_summary_path = mauve_dir / f"{mauve_label}_summary.json"
+    if mauve_rc == 0 and mauve_summary_path.exists():
+        result["mauve_summary"] = json.loads(mauve_summary_path.read_text())
+
+    # --- Overall status: "completed" iff every requested metric succeeded. ---
+    all_ok = all(v == "ok" for v in result["metrics_status"].values())
+    result["status"] = "completed" if all_ok else "partial_" + "_".join(
+        k for k, v in result["metrics_status"].items() if v != "ok"
+    )
     return result
 
 
@@ -176,23 +296,58 @@ def main():
     )
     parser.add_argument(
         "--manifest-path",
-        default=str(REPO_ROOT / "results" / "p9" / "manifest.json"),
-        help="Independent manifest path per run (P9's default is preserved for "
-        "backward compatibility -- pass a different path for any other run, "
-        "e.g. P11's 150M scaling run, so manifests never collide).",
+        default=None,
+        help="P13a: defaults to `<run-dir>/eval/manifest.json` (run-specific) "
+        "when not given -- NOT a shared `results/p9/manifest.json` default, "
+        "which risked two unrelated runs silently sharing/overwriting one "
+        "manifest. Pass explicitly only to deliberately reuse a specific "
+        "manifest file.",
     )
     args = parser.parse_args()
 
     run_dir = Path(args.run_dir)
     checkpoint_dir = run_dir / "checkpoints"
-    manifest_path = Path(args.manifest_path)
+    manifest_path = Path(args.manifest_path) if args.manifest_path else run_dir / "eval" / "manifest.json"
     manifest = load_manifest(manifest_path)
     manifest["eval_type"] = "setflow_periodic_milestone_eval"
+
+    config_path = run_dir / "resolved_config.yaml"
+    if not config_path.exists():
+        config_path = run_dir / ".hydra" / "config.yaml"
+    run_config = resolve_run_config(config_path)
+    run_identity = compute_run_identity(
+        run_dir, config_path, args.num_samples, args.base_seed, args.num_flow_steps,
+        args.planner, args.time_schedule, run_config,
+    )
+
+    cached_identity = manifest.get("run_identity")
+    if cached_identity is not None and cached_identity != run_identity:
+        mismatched = {
+            k for k in run_identity
+            if cached_identity.get(k) != run_identity[k]
+        }
+        print(
+            f"WARNING: manifest {manifest_path} was built under a DIFFERENT "
+            f"run identity (mismatched fields: {sorted(mismatched)}) -- "
+            f"treating all its previously-'completed' results as NOT "
+            f"covering this invocation (they will be re-evaluated, not "
+            f"silently trusted or overwritten in place -- old entries are "
+            f"kept under their own batch numbers but excluded from "
+            f"done_batches)."
+        )
+        identity_ok_batches = set()
+    else:
+        identity_ok_batches = None  # None = "all batches are identity-OK"
+    manifest["run_identity"] = run_identity
 
     all_targets = list(range(args.eval_every, args.max_duration + 1, args.eval_every))
 
     while True:
-        done_batches = {r["batch"] for r in manifest["results"] if r.get("status") == "completed"}
+        done_batches = {
+            r["batch"] for r in manifest["results"]
+            if r.get("status") == "completed"
+            and (identity_ok_batches is None or r["batch"] in identity_ok_batches)
+        }
         latest = find_latest_checkpoint(checkpoint_dir)
         latest_batch = latest[1] if latest else 0
         targets = pending_eval_targets(
@@ -228,9 +383,13 @@ def main():
             ] + [result]
             manifest["results"].sort(key=lambda r: r["batch"])
             save_manifest(manifest_path, manifest)
-            print(f"[batch {batch}] status={result['status']}")
+            print(f"[batch {batch}] status={result['status']} metrics={result.get('metrics_status')}")
 
-        done_batches = {r["batch"] for r in manifest["results"] if r.get("status") == "completed"}
+        done_batches = {
+            r["batch"] for r in manifest["results"]
+            if r.get("status") == "completed"
+            and (identity_ok_batches is None or r["batch"] in identity_ok_batches)
+        }
         if done_batches.issuperset(all_targets) or args.once:
             break
         time.sleep(args.poll_interval_seconds)

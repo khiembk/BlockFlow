@@ -11,7 +11,8 @@ Protocol (matches the official FLM/ELF implementations exactly, verified by
 a shared sample set):
   1. Decode the saved RAW full token-id canvas (not the already-stripped
      `"samples"` text) with the generation tokenizer (bert-base-uncased for
-     this project), `skip_special_tokens=False` -- FLM's own
+     LM1B runs, gpt2 -- registered via the same special-token utility
+     training used -- for OWT runs), `skip_special_tokens=False` -- FLM's own
      `tokenizer.batch_decode(samples)` call has no `skip_special_tokens`
      argument, which defaults to False in HF, i.e. CLS/SEP are retained as
      literal text.
@@ -44,12 +45,73 @@ import json
 import math
 from pathlib import Path
 
+import hydra.utils
 import torch
 import torch.nn.functional as F
+from omegaconf import OmegaConf
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from scripts.utils import maybe_add_missing_special_tokens, register_useful_resolvers
+
+register_useful_resolvers()
 
 LM1B_MAX_LENGTH = 128
 OWT_MAX_LENGTH = 1024
+
+
+def resolve_and_validate_source_tokenizer(tokenizer_name: str, config_path: str | None):
+    """P13a: `raw_full_ids` can contain the training run's registered
+    special ids (e.g. SetFlow-on-GPT-2's mask_token_id=50257), which a raw
+    `AutoTokenizer.from_pretrained("gpt2")` silently DROPS when decoding
+    (`tokenizer.decode([50257]) == ""`, no error) -- apply the SAME
+    registration utility training used (`maybe_add_missing_special_tokens`)
+    before decoding, exactly mirroring
+    `generate_samples_setflow.resolve_and_validate_tokenizer`. When
+    `config_path` is given, also assert the registered tokenizer agrees
+    with the checkpoint's own ACTUAL resolved model config (vocab size +
+    every special id) -- compares against the instantiated `SetFlowConfig`
+    (cheap: no weights, no GPU), not the raw `tokenization_config` dict,
+    since `SetFlowConfig` overrides bos/eos from cls/sep for BERT-family
+    tokenizers (the model's real bos/eos are 101/102, not
+    `tokenization_config`'s own pre-override 102/102). `config_path` is
+    optional for standalone/manual invocations that don't have a config
+    handy, but every periodic-eval call site should always pass it."""
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+    tokenizer = maybe_add_missing_special_tokens(tokenizer)
+    if config_path is None:
+        return tokenizer
+
+    cfg = OmegaConf.load(config_path)
+    model_config = hydra.utils.instantiate(cfg.model.config, _recursive_=False)
+    model_special_ids = {
+        "vocab_size": model_config.vocab_size,
+        "bos_token_id": model_config.bos_token_id,
+        "eos_token_id": model_config.eos_token_id,
+        "pad_token_id": model_config.pad_token_id,
+        "mask_token_id": model_config.mask_token_id,
+    }
+    mismatches = []
+    if len(tokenizer) != model_special_ids["vocab_size"]:
+        mismatches.append(
+            f"vocab_size: {len(tokenizer)} != {model_special_ids['vocab_size']}"
+        )
+    for key in ("bos_token_id", "eos_token_id", "pad_token_id", "mask_token_id"):
+        eval_value = getattr(tokenizer, key, None)
+        saved_value = model_special_ids.get(key)
+        if key in ("bos_token_id", "eos_token_id"):
+            cls_id = getattr(tokenizer, "cls_token_id", None)
+            sep_id = getattr(tokenizer, "sep_token_id", None)
+            if cls_id is not None and sep_id is not None:
+                eval_value = cls_id if key == "bos_token_id" else sep_id
+        if eval_value != saved_value:
+            mismatches.append(f"{key}: {eval_value!r} != {saved_value!r}")
+    if mismatches:
+        raise ValueError(
+            f"Resolved source tokenizer {tokenizer_name!r} does not match "
+            f"the checkpoint's own resolved model config at "
+            f"{config_path!r}: " + "; ".join(mismatches)
+        )
+    return tokenizer
 
 
 def decode_raw_ids_with_specials(
@@ -178,6 +240,14 @@ def main():
     parser.add_argument("--samples-path", required=True)
     parser.add_argument("--output-path", required=True)
     parser.add_argument("--source-tokenizer", default="bert-base-uncased")
+    parser.add_argument(
+        "--config-path", default=None,
+        help="Checkpoint's saved resolved Hydra config -- when given, the "
+        "resolved source tokenizer (after the same special-token "
+        "registration training used) is asserted to match the "
+        "checkpoint's own tokenization_config (P13a). Optional for "
+        "standalone/manual invocations without a config handy.",
+    )
     parser.add_argument("--eval-model-name", default="gpt2-large")
     parser.add_argument("--max-length", type=int, default=LM1B_MAX_LENGTH)
     parser.add_argument("--reference-group-size", type=int, default=32)
@@ -189,7 +259,9 @@ def main():
     records = data["records"]
     raw_full_ids_list = [r["raw_full_ids"] for r in records]
 
-    source_tokenizer = AutoTokenizer.from_pretrained(args.source_tokenizer)
+    source_tokenizer = resolve_and_validate_source_tokenizer(
+        args.source_tokenizer, args.config_path
+    )
     device = args.device if torch.cuda.is_available() else "cpu"
     result = compute_gen_ppl_flm_compatible(
         raw_full_ids_list,
@@ -201,6 +273,11 @@ def main():
         device=device,
     )
     result["samples_path"] = str(args.samples_path)
+    result["source_tokenizer"] = args.source_tokenizer
+    result["source_tokenizer_vocab_size"] = len(source_tokenizer)
+    result["source_tokenizer_mask_token_id"] = getattr(
+        source_tokenizer, "mask_token_id", None
+    )
 
     output_path = Path(args.output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
