@@ -27,6 +27,15 @@ def _make_tokenization_config(tokenizer_cfg: DictConfig) -> dict[str, Any]:
         "pad_token_id": tokenizer.pad_token_id,
         "eos_token_id": tokenizer.eos_token_id,
         "pad_vocab_size_multiple": pad_vocab_size_multiple,
+        # BERT-family tokenizers have no native bos/eos: the generic
+        # fallback above (`maybe_add_missing_special_tokens`) aliases BOTH
+        # to the separator token, losing the genuine CLS-vs-SEP distinction
+        # those tokenizers actually have. Surface cls/sep separately
+        # (None for tokenizers without them, e.g. GPT-2) so callers that
+        # need that distinction (SetFlow's packed-data BOS/EOS contract)
+        # can recover it without re-deriving it themselves.
+        "cls_token_id": getattr(tokenizer, "cls_token_id", None),
+        "sep_token_id": getattr(tokenizer, "sep_token_id", None),
     }
 
 

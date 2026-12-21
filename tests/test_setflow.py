@@ -15,10 +15,13 @@ class _DummyTokenizer:
     pass
 
 
-# SetFlowConfig pins bos/eos to the real BERT CLS/SEP ids (101/102)
-# unconditionally (Sec 3's packed-data contract) regardless of what's passed
-# in -- so these tests use those real ids directly, with a vocab large
-# enough to contain them.
+# SetFlowConfig only overrides bos/eos from cls_token_id/sep_token_id when
+# BOTH are present in `tokenization_config` (BERT-family packed-data
+# contract, Sec 3) -- these tests pass bos/eos directly as plain kwargs
+# with no `tokenization_config`, so they pass through unchanged. Real BERT
+# CLS/SEP ids (101/102) are used here for realism, with a vocab large
+# enough to contain them. See TestGpt2StyleBosEqualsEos below for the
+# tokenizer-aware resolution path itself (P13).
 BOS, EOS, MASK, PAD = 101, 102, 103, 0
 VOCAB = 120
 
@@ -377,3 +380,90 @@ class TestCheckpointRoundTrip:
             out_after = model2(input_ids=ids)
         torch.testing.assert_close(out_before.loss, out_after.loss)
         torch.testing.assert_close(out_before.logits, out_after.logits)
+
+
+# P13: GPT-2's bos_token_id == eos_token_id == 50256 is the tokenizer's own
+# real convention (not a BERT-style fallback artifact) -- SetFlowConfig
+# must resolve both to the SAME id via `tokenization_config` (no cls/sep
+# present) rather than forcing them apart, and SetFlow's forward/generation
+# must function correctly with bos==eos (it never reads eos_token_id
+# functionally, only bos_token_id to fix the canvas's first position).
+GPT2_BOS = GPT2_EOS = 50256
+GPT2_VOCAB = 50258  # len(tokenizer) after maybe_add_missing_special_tokens adds a mask token
+
+
+def build_gpt2_style_model(length=12, hidden=24, heads=4, layers=2, num_flow_steps=4, seed=0):
+    torch.manual_seed(seed)
+    max_window = min(8, length - 1)
+    desired_window = min(4, max_window)
+    backbone_config = {
+        "_target_": "src.backbone.dit_continuous.ContinuousDIT",
+        "length": length,
+        "causal_attention": False,
+        "adaln": True,
+        "hidden_size": hidden,
+        "cond_dim": hidden,
+        "n_heads": heads,
+        "num_layers": layers,
+        "dropout": 0.0,
+        "tie_word_embeddings": True,
+        "vocab_size": GPT2_VOCAB,
+        "block_size": length,
+        "attn_backend": "sdpa",
+        "pretrained_model_name_or_path": None,
+        "continuous_embedding_type": "shared_linear",
+    }
+    tokenization_config = {
+        "vocab_size": GPT2_VOCAB,
+        "mask_token_id": GPT2_VOCAB - 1,
+        "bos_token_id": GPT2_BOS,
+        "pad_token_id": GPT2_EOS,  # PAD aliases EOS, like real GPT-2
+        "eos_token_id": GPT2_EOS,
+        "pad_vocab_size_multiple": 1,
+        "cls_token_id": None,
+        "sep_token_id": None,
+    }
+    config = SetFlowConfig(
+        length=length,
+        backbone_config=backbone_config,
+        noise_config=None,
+        attn_backend="sdpa",
+        tokenization_config=tokenization_config,
+        ordering_horizon=length,
+        desired_window=desired_window,
+        max_window=max_window,
+        order_grid_steps=length,
+        num_flow_steps=num_flow_steps,
+    )
+    model = SetFlow(config, tokenizer=_DummyTokenizer())
+    model.eval()
+    return model
+
+
+class TestGpt2StyleBosEqualsEos:
+    def test_tokenization_config_resolves_bos_equals_eos(self):
+        model = build_gpt2_style_model()
+        assert model.bos_token_id == GPT2_BOS
+        assert model.eos_token_id == GPT2_EOS
+        assert model.bos_token_id == model.eos_token_id
+        assert model.vocab_size == GPT2_VOCAB
+
+    def test_forward_loss_finite_with_bos_equals_eos(self):
+        model = build_gpt2_style_model()
+        ids = torch.randint(4, GPT2_VOCAB, (3, model.length))
+        ids[:, 0] = GPT2_BOS
+        out = model(input_ids=ids)
+        assert out.logits.shape == (3, model.length - 1, GPT2_VOCAB)
+        assert torch.isfinite(out.loss)
+
+    def test_generation_fills_every_position_without_eos_truncation(self):
+        model = build_gpt2_style_model(length=16)
+        break_zero_init_symmetry(model, seed=7)
+        sequences = model.generate(base_seed=0, schedule_seed=1, device="cpu")
+        assert sequences.shape == (1, 16)
+        assert sequences[0, 0].item() == GPT2_BOS
+        # No position is left unfilled, and generation doesn't stop early
+        # just because an internal position happens to decode to the
+        # bos==eos id -- every one of the other 15 positions is some valid
+        # vocab id (no sentinel/uninitialized value remains).
+        assert (sequences[0] >= 0).all() and (sequences[0] < GPT2_VOCAB).all()

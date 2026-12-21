@@ -1,0 +1,2 @@
+_target_: src.datasets.preprocessed_dataset.load_preprocessed_dataset
+dataset_path: '${oc.env:DATA_DIR}/owt_valid_bs1024_packed_setflow_gpt2.dat'

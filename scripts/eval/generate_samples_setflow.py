@@ -33,6 +33,42 @@ def build_setflow_model_from_config(config_path: str, tokenizer) -> SetFlow:
     return SetFlow(model_config, tokenizer=tokenizer)
 
 
+def resolve_tokenizer_name(explicit_tokenizer: str | None, config_path: str) -> str:
+    """P13: the model architecture/order-schedule/time-representation are
+    already strictly config-driven (this file's own docstring) -- the
+    tokenizer used to be the one exception, defaulting to
+    'bert-base-uncased' regardless of the run's actual tokenizer (a silent-
+    wrong-vocabulary-decode risk, the same bug class as the MAUVE
+    reference-builder bug fixed earlier this project). If the caller didn't
+    pass `--tokenizer` explicitly, resolve it from the checkpoint's own
+    saved resolved Hydra config instead of guessing."""
+    if explicit_tokenizer is not None:
+        return explicit_tokenizer
+    cfg = OmegaConf.load(config_path)
+    return cfg.tokenizer.pretrained_model_name_or_path
+
+
+def resolve_special_ids(tokenizer) -> set[int]:
+    """BERT-family tokenizers' genuine start/delimiter distinction lives in
+    cls_token_id/sep_token_id (bos_token_id/eos_token_id are None on a raw,
+    unprocessed BERT tokenizer). GPT-2-family tokenizers have no cls/sep at
+    all, but DO have a real bos_token_id/eos_token_id (both 50256) -- prefer
+    cls/sep when the tokenizer actually has that distinction, else fall
+    back to bos/eos. Mirrors `SetFlowConfig`'s own bos/eos resolution
+    priority (src/denoiser/setflow.py)."""
+    cls_id = getattr(tokenizer, "cls_token_id", None)
+    sep_id = getattr(tokenizer, "sep_token_id", None)
+    if cls_id is not None and sep_id is not None:
+        ids = {cls_id, sep_id}
+    else:
+        ids = {
+            getattr(tokenizer, "bos_token_id", None),
+            getattr(tokenizer, "eos_token_id", None),
+        }
+    ids.add(getattr(tokenizer, "pad_token_id", None))
+    return {i for i in ids if i is not None}
+
+
 def load_setflow_checkpoint(
     checkpoint_path: str,
     config_path: str,
@@ -99,7 +135,7 @@ def _generate_one(
     diagnostics = token_diversity_diagnostics(
         raw_full_ids=raw_ids,
         seed_len=1,
-        special_ids={tokenizer.cls_token_id, tokenizer.sep_token_id, tokenizer.pad_token_id},
+        special_ids=resolve_special_ids(tokenizer),
     )
     return {
         "seed": seed,
@@ -268,7 +304,13 @@ def main():
         help="Required when --time-schedule=mixed_physical_flm, must be in "
         "[0, 1]. Ignored for every other schedule.",
     )
-    parser.add_argument("--tokenizer", default="bert-base-uncased")
+    parser.add_argument(
+        "--tokenizer", default=None,
+        help="Defaults to the checkpoint's own saved resolved Hydra config's "
+        "tokenizer.pretrained_model_name_or_path (P13) -- only pass this "
+        "explicitly to deliberately decode with a DIFFERENT tokenizer than "
+        "the one the checkpoint was trained with.",
+    )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument(
         "--num-workers", type=int, default=1,
@@ -284,12 +326,13 @@ def main():
         parser.error(f"--mix-alpha must be in [0, 1], got {args.mix_alpha}")
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
+    tokenizer_name = resolve_tokenizer_name(args.tokenizer, args.config_path)
 
     if args.num_workers > 1:
         records, elapsed = generate_samples_setflow_parallel(
             checkpoint_path=args.checkpoint_path,
             config_path=args.config_path,
-            tokenizer_name=args.tokenizer,
+            tokenizer_name=tokenizer_name,
             num_samples=args.num_samples,
             base_seed=args.base_seed,
             planner=args.planner,
@@ -299,12 +342,12 @@ def main():
             time_schedule=args.time_schedule,
             mix_alpha=args.mix_alpha,
         )
-        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
         model, metadata = load_setflow_checkpoint(
             args.checkpoint_path, args.config_path, tokenizer, device
         )
     else:
-        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
         model, metadata = load_setflow_checkpoint(
             args.checkpoint_path, args.config_path, tokenizer, device
         )
@@ -337,6 +380,7 @@ def main():
             "num_samples_requested": args.num_samples,
             "num_samples_attempted": len(records),
             "num_empty_decoded": num_empty,
+            "tokenizer": tokenizer_name,
             "planner": args.planner,
             "num_flow_steps": effective_num_flow_steps,
             "time_schedule": args.time_schedule,

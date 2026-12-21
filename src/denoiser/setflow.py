@@ -97,18 +97,26 @@ class SetFlowConfig(DenoiserConfig):
         self.gaussian_logit_residual = gaussian_logit_residual
         # `DenoiserConfig.__init__` (just ran via `super().__init__` above)
         # always lets `tokenization_config` clobber these two fields when
-        # present -- and bert-base-uncased has no true BOS/EOS token, so the
-        # repo's generic `_make_tokenization_config`/
-        # `maybe_add_missing_special_tokens` fallback aliases BOTH
-        # `bos_token_id` and `eos_token_id` to SEP (102). SetFlow's packed-
-        # data contract (Sec 3) requires CLS(101) as the fixed start token
-        # and SEP(102) as the distinct inter-sentence delimiter -- pin both
-        # explicitly here rather than trusting whatever the generic
-        # tokenizer-derived config resolved to (matches the spec's own
-        # instruction: "Ensure BOS/EOS inside resolved tokenization_config
-        # agree with these explicit new-mode IDs").
-        self.bos_token_id = 101
-        self.eos_token_id = 102
+        # present -- and BERT-family tokenizers (e.g. bert-base-uncased)
+        # have no true BOS/EOS token, so the repo's generic
+        # `_make_tokenization_config`/`maybe_add_missing_special_tokens`
+        # fallback aliases BOTH `bos_token_id` and `eos_token_id` to SEP,
+        # losing the genuine CLS-vs-SEP distinction those tokenizers
+        # actually have. SetFlow's packed-data contract (Sec 3) requires a
+        # fixed start token distinct from the inter-sentence delimiter --
+        # when the tokenizer genuinely has that distinction (CLS/SEP), pin
+        # bos/eos to it explicitly rather than trusting the lossy generic
+        # fallback. Tokenizers with a NATIVE bos/eos pair (e.g. GPT-2,
+        # where bos_token_id == eos_token_id == 50256 is the tokenizer's
+        # own real convention, not a fallback artifact) are left exactly
+        # as the generic resolution set them -- SetFlow never reads
+        # `self.eos_token_id` for anything functional (only `bos_token_id`,
+        # to fix the canvas's first position), so bos==eos is safe.
+        cls_id = (self.tokenization_config or {}).get("cls_token_id")
+        sep_id = (self.tokenization_config or {}).get("sep_token_id")
+        if cls_id is not None and sep_id is not None:
+            self.bos_token_id = cls_id
+            self.eos_token_id = sep_id
 
 
 # P12a diagnostic grids (docs/euler_grid_regression_diagnostic.md): a 2x2

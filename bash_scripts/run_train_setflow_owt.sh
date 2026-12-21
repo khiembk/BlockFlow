@@ -1,11 +1,14 @@
 #!/bin/bash
-# SetFlow on packed OpenWebText, same hyperparameters/architecture as the
-# P11 150M LM1B run (bash_scripts/run_train_setflow_lm1b.sh with
-# HIDDEN_SIZE=768/N_LAYERS=13/N_HEADS=12/MAX_DURATION=200000ba), swapped to
-# a size-matched packed OWT cache (same CLS/SEP/128-token packing
-# convention, built via scripts/data/build_setflow_packed_owt.py from
-# OWT shards 00000-00008, ~4.3GB raw -- matched to LM1B's own ~4.3GB raw
-# train corpus so token-count-per-run stays comparable).
+# SetFlow P13: standard OpenWebText Stage 1 pretraining, GPT-2 tokenizer,
+# length 1024, FLM-protocol packed data (see
+# scripts/data/build_setflow_packed_owt_gpt2.py, docs/p13_owt_stage1.md).
+# NOT size-matched/length-128/BERT-tokenized -- that experiment (the
+# previous version of this file) was replaced entirely per this task's
+# explicit requirement. Model depth is REDUCED from the LM1B 150M run's 13
+# layers to 9 (hidden_size/n_heads unchanged) to compensate for GPT-2's
+# larger tied embedding/output matrix (50258 x 768 vs BERT's 30522 x 768)
+# and land close to 150M total params -- see docs/p13_owt_stage1.md Sec 2
+# for the measured parameter count at each depth considered.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
@@ -15,44 +18,57 @@ source "${REPO_ROOT}/setup_env.sh"
 NUM_VISIBLE_DEVICES="${NUM_VISIBLE_DEVICES:-$(nvidia-smi -L 2>/dev/null | wc -l)}"
 RUN_DIR="${RUN_DIR:-/scratch/${USER}/blockflow_outputs}"
 
-LENGTH=128
+LENGTH=1024
 HIDDEN_SIZE="${HIDDEN_SIZE:-768}"
-N_LAYERS="${N_LAYERS:-13}"
+N_LAYERS="${N_LAYERS:-9}"
 N_HEADS="${N_HEADS:-12}"
-TOKENIZER_NAME="${TOKENIZER_NAME:-bert-base-uncased}"
-VOCAB_SIZE="${VOCAB_SIZE:-30522}"
+TOKENIZER_NAME="${TOKENIZER_NAME:-gpt2}"
+# Effective vocab AFTER scripts.utils.maybe_add_missing_special_tokens adds
+# a mask_token slot (GPT-2 has none natively) -- NOT raw GPT-2's 50257.
+# Verify with: PYTHONPATH=. python -c "from transformers import
+# AutoTokenizer; from scripts.utils import
+# maybe_add_missing_special_tokens; print(len(maybe_add_missing_special_
+# tokens(AutoTokenizer.from_pretrained('gpt2'))))" -- must match whatever
+# this prints EXACTLY, or the embedding/output head and the tokenizer will
+# disagree on vocab size (crashes loudly at the first forward pass, not a
+# silent corruption -- see docs/p13_owt_stage1.md Sec 2).
+VOCAB_SIZE="${VOCAB_SIZE:-50258}"
 ATTN_BACKEND=sdpa
 SEED="${SEED:-1234}"
 
 DESIRED_WINDOW="${DESIRED_WINDOW:-4}"
 MAX_WINDOW="${MAX_WINDOW:-8}"
+# NOT scaled to LENGTH=1024 -- this is the planner's time-grid discretization
+# granularity (Sec 6.2), architecturally independent of sequence length,
+# per this task's explicit instruction not to confuse the two.
 ORDER_GRID_STEPS="${ORDER_GRID_STEPS:-128}"
 NUM_FLOW_STEPS="${NUM_FLOW_STEPS:-16}"
 
-# Size-matched packed OWT cache (see scripts/data/build_setflow_packed_owt.py).
-OWT_TRAIN_PATH="${OWT_TRAIN_PATH:-/scratch/khiem.tran@ad.wsu.edu/mdlm/data_cache/owt_train_bs128_packed_setflow.dat}"
-OWT_EVAL_PATH="${OWT_EVAL_PATH:-/scratch/khiem.tran@ad.wsu.edu/mdlm/data_cache/owt_eval_bs128_packed_setflow.dat}"
+OWT_TRAIN_PATH="${OWT_TRAIN_PATH:-/scratch/khiem.tran@ad.wsu.edu/mdlm/data_cache/owt_train_bs1024_packed_setflow_gpt2.dat}"
+OWT_EVAL_PATH="${OWT_EVAL_PATH:-/scratch/khiem.tran@ad.wsu.edu/mdlm/data_cache/owt_valid_bs1024_packed_setflow_gpt2.dat}"
 
 LR=3e-4
 WARMUP_DURATION="${WARMUP_DURATION:-2500ba}"
 BATCH_SIZE="${BATCH_SIZE:-512}"
-MAX_DURATION="${MAX_DURATION:-200000ba}"
-SAVE_INTERVAL="${SAVE_INTERVAL:-5000ba}"
-EVAL_INTERVAL="${EVAL_INTERVAL:-5000ba}"
+MAX_DURATION="${MAX_DURATION:-100000ba}"
+SAVE_INTERVAL="${SAVE_INTERVAL:-10000ba}"
+EVAL_INTERVAL="${EVAL_INTERVAL:-10000ba}"
 
 PRETRAINED_MODEL_NAME_OR_PATH=null
 
-RUN_NAME="${RUN_NAME:-setflow_p13_owt_packed_150m_200k_seed${SEED}}"
+RUN_NAME="${RUN_NAME:-setflow_p13_owt_gpt2_1024_150m_100k_seed${SEED}}"
 
-GPU_TYPE=$(nvidia-smi --query-gpu=name --format=csv,noheader | sed -E 's/.*(A[0-9]+|H100|A6000).*/\1/' | head -n 1)
+# Measured on a single A100 (docs/p13_owt_stage1.md Sec 3): micro_bs=16 ->
+# ~32.5GB peak, well under 80GB, vs. micro_bs=32's ~63GB (too close to the
+# limit on a SHARED GPU where other jobs may also be running). Do NOT
+# reuse the LM1B launcher's micro_bs=256 default -- a length-1024 dual-copy
+# example is (2x1024-1)=2047 positions with dense 50258-wide noise tensors,
+# roughly 16x the attention cost of LM1B's length-128 rows at the same
+# batch size.
 if [[ -n "${MICRO_BATCH_SIZE:-}" ]]; then
     :
-elif [[ "$GPU_TYPE" == "A100" || "$GPU_TYPE" == "H100" ]]; then
-    MICRO_BATCH_SIZE=256
-elif [[ "$GPU_TYPE" == "A6000" ]]; then
-    MICRO_BATCH_SIZE=32
 else
-    MICRO_BATCH_SIZE=8
+    MICRO_BATCH_SIZE=16
 fi
 NUM_WORKERS="${NUM_WORKERS:-4}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
@@ -73,11 +89,12 @@ if [[ $(( MICRO_BATCH_SIZE * NUM_VISIBLE_DEVICES * GRAD_ACCUM )) -ne "${BATCH_SI
     exit 1
 fi
 
-echo "=== SetFlow OWT (P13) launch ==="
+echo "=== SetFlow OWT Stage1 (P13) launch ==="
 echo "run_name=${RUN_NAME} run_dir=${RUN_DIR}/${RUN_NAME}"
 echo "effective_batch=${BATCH_SIZE} = micro(${MICRO_BATCH_SIZE}) * devices(${NUM_VISIBLE_DEVICES}) * grad_accum(${GRAD_ACCUM})"
 echo "train_path=${OWT_TRAIN_PATH}"
 echo "eval_path=${OWT_EVAL_PATH}"
+echo "vocab_size=${VOCAB_SIZE} length=${LENGTH} hidden=${HIDDEN_SIZE} layers=${N_LAYERS} heads=${N_HEADS}"
 
 composer -n ${NUM_VISIBLE_DEVICES} scripts/composer_scripts/train_discrete_denoiser.py \
   run_name=${RUN_NAME} \
@@ -87,8 +104,8 @@ composer -n ${NUM_VISIBLE_DEVICES} scripts/composer_scripts/train_discrete_denoi
   tokenizer.pretrained_model_name_or_path=${TOKENIZER_NAME} \
   collator=blockflow \
   collator@eval_collator=blockflow \
-  dataset@train_dataset=owt_train_setflow_packed \
-  dataset@eval_dataset=owt_eval_setflow_packed \
+  dataset@train_dataset=owt_train_setflow_packed_gpt2 \
+  dataset@eval_dataset=owt_eval_setflow_packed_gpt2 \
   train_dataset.dataset_path=${OWT_TRAIN_PATH} \
   eval_dataset.dataset_path=${OWT_EVAL_PATH} \
   model=setflow \

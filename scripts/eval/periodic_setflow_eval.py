@@ -12,6 +12,8 @@ import sys
 import time
 from pathlib import Path
 
+from omegaconf import OmegaConf
+
 from scripts.eval.periodic_real_checkpoint_eval import (
     REPO_ROOT,
     extract_batch_number,
@@ -25,6 +27,17 @@ from scripts.eval.periodic_real_checkpoint_eval import (
 )
 
 del extract_batch_number  # re-exported only for callers that want it directly
+
+
+def resolve_source_tokenizer_and_length(config_path: Path) -> tuple[str, int]:
+    """P13: the GenPPL subprocess call used to hardcode `--max-length 128`
+    unconditionally (correct for LM1B/BERT, silently wrong for any other
+    run) with no `--source-tokenizer` passed at all (silently defaulting to
+    `compute_gen_ppl_flm.py`'s own `bert-base-uncased` default). Resolve
+    both from the run's own saved config instead, mirroring
+    `generate_samples_setflow.resolve_tokenizer_name`."""
+    cfg = OmegaConf.load(config_path)
+    return cfg.tokenizer.pretrained_model_name_or_path, int(cfg.model.config.length)
 
 
 def evaluate_checkpoint(
@@ -98,6 +111,7 @@ def evaluate_checkpoint(
     # from this pipeline (it remains in place for the unrelated
     # AdaptiveBlockFlow pipeline in `periodic_real_checkpoint_eval.py`,
     # which still depends on it).
+    source_tokenizer, model_length = resolve_source_tokenizer_and_length(config_path)
     ppl_path = eval_dir / "ppl.json"
     ppl_log = eval_dir / "gen_ppl.log"
     ppl_cmd = [
@@ -109,8 +123,10 @@ def evaluate_checkpoint(
         str(ppl_path),
         "--eval-model-name",
         "gpt2-large",
+        "--source-tokenizer",
+        source_tokenizer,
         "--max-length",
-        "128",
+        str(model_length),
     ]
     ppl_rc, ppl_log_tail = run_subprocess(ppl_cmd, ppl_log)
     result["ppl_path"] = str(ppl_path)
