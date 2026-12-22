@@ -16,12 +16,15 @@ import hydra
 import torch
 from omegaconf import DictConfig, OmegaConf
 
+from scripts.eval.generate_samples_setflow import resolve_special_ids
 from scripts.utils import register_useful_resolvers, set_seed
 from src.rl.budget_grpo import BudgetGroupSample, budget_grpo_update
 from src.rl.budget_mask_policy import BudgetMaskPolicy
 from src.rl.budget_rewards import (
+    DEFAULT_LAMBDA_ENTROPY,
     Gpt2SmallScorer,
     compute_endpoint_confidence_debug_reward,
+    compute_lm1b_quality_entropy_proxy_reward,
     compute_lm1b_quality_proxy_reward,
     compute_original_task_reward,
 )
@@ -52,7 +55,7 @@ def _assert_allocated_a40(device: str) -> None:
     log.info("Confirmed A40 device: %s (%s)", device, name)
 
 
-def _build_reward_fn(cfg: DictConfig, scorer_holder: dict):
+def _build_reward_fn(cfg: DictConfig, scorer_holder: dict, tokenizer):
     mode = cfg.reward.mode
     if float(cfg.reward.cost_penalty) != 0.0:
         raise ValueError(
@@ -65,14 +68,30 @@ def _build_reward_fn(cfg: DictConfig, scorer_holder: dict):
             "q_estimator callback wired in by the caller of this script "
             "(no CLI-level default is provided, since synthesizing one "
             "would misrepresent the theoretical reward). Use "
-            "'lm1b_quality_proxy' or 'endpoint_confidence_debug' for a "
-            "runnable, explicitly-labeled-as-proxy alternative."
+            "'lm1b_quality_entropy_proxy' or 'endpoint_confidence_debug' for "
+            "a runnable, explicitly-labeled-as-proxy alternative."
         )
     elif mode == "lm1b_quality_proxy":
+        log.warning(
+            "reward.mode='lm1b_quality_proxy' has no diversity term and is "
+            "known to be exploitable (observed: collapse to a repeated "
+            "degenerate token). Prefer 'lm1b_quality_entropy_proxy' unless "
+            "you have a specific reason not to."
+        )
         def reward_fn(episode, decoded_text):
             if "scorer" not in scorer_holder:
                 scorer_holder["scorer"] = Gpt2SmallScorer(device="cuda", model_name=cfg.reward.scorer_model)
             return compute_lm1b_quality_proxy_reward(decoded_text, scorer_holder["scorer"])
+        return reward_fn
+    elif mode == "lm1b_quality_entropy_proxy":
+        special_ids = resolve_special_ids(tokenizer)
+        lambda_entropy = float(cfg.reward.get("lambda_entropy", DEFAULT_LAMBDA_ENTROPY))
+        def reward_fn(episode, decoded_text):
+            if "scorer" not in scorer_holder:
+                scorer_holder["scorer"] = Gpt2SmallScorer(device="cuda", model_name=cfg.reward.scorer_model)
+            return compute_lm1b_quality_entropy_proxy_reward(
+                episode, scorer_holder["scorer"], special_ids, lambda_entropy=lambda_entropy,
+            )
         return reward_fn
     elif mode == "endpoint_confidence_debug":
         def reward_fn(episode, decoded_text):
@@ -190,7 +209,7 @@ def main(cfg: DictConfig) -> None:
         log.info("Resumed at global_step=%d", global_step)
 
     scorer_holder: dict = {}
-    reward_fn = _build_reward_fn(cfg, scorer_holder)
+    reward_fn = _build_reward_fn(cfg, scorer_holder, tokenizer)
 
     train_rounds = [h for h in cfg.budget.train_rounds if h > 1]
     if not train_rounds:

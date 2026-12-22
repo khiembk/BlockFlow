@@ -7,10 +7,12 @@ import inspect
 
 import torch
 
+from scripts.eval.generate_samples_setflow import resolve_special_ids
 from src.rl.budget_rewards import (
     UNSCORABLE_NLL,
     Gpt2SmallScorer,
     compute_endpoint_confidence_debug_reward,
+    compute_lm1b_quality_entropy_proxy_reward,
     compute_lm1b_quality_proxy_reward,
     compute_original_task_reward,
 )
@@ -154,3 +156,78 @@ class TestGpt2SmallScorerBatchLogic:
         results = scorer.mean_nll_batch(["abc", "a"])
         assert len(results) == 2
         assert all(torch.isfinite(torch.tensor(r)) for r in results)
+
+
+class TestQualityEntropyProxyPreventsRepeatedTokenCollapse:
+    """Regression test for the exact incident this reward mode was added to
+    fix: a budget-constrained GRPO run on pure `lm1b_quality_proxy` (no
+    diversity term) collapsed to emitting a single highly-predictable
+    repeated token ("- - - - ..."), which GPT-2 scored as near-zero NLL
+    (observed reward ~-0.19) despite being degenerate garbage -- far
+    "better" under pure -NLL than genuinely diverse text (observed reward
+    ~-5.6). `lambda_entropy` must be large enough that the combined reward
+    reverses this ordering."""
+
+    class _FixedNLLScorer:
+        """Reproduces the exact observed NLL magnitudes from the real
+        incident without downloading GPT-2: ~0.19 for the degenerate text,
+        ~5.6 for diverse text."""
+
+        def mean_nll_batch(self, texts):
+            return [0.19 if set(t.split()) <= {"-", "it"} else 5.6 for t in texts]
+
+    def _episode(self, raw_full_ids, decoded_text):
+        return type("FakeEpisode", (), {"raw_full_ids": raw_full_ids, "decoded_text": decoded_text})()
+
+    def test_degenerate_repeated_token_scores_worse_than_diverse_text(self):
+        import random
+
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained("bert-base-uncased")
+        special_ids = resolve_special_ids(tok)
+        scorer = self._FixedNLLScorer()
+
+        degenerate_text = "- " * 120
+        diverse_text = (
+            "the president said the economy will grow next year as markets "
+            "react to new policy announcements from washington officials"
+        )
+
+        rng = random.Random(0)
+        degenerate_ids = [101] + [tok.convert_tokens_to_ids("-")] * 150
+        diverse_token_ids = tok(diverse_text, add_special_tokens=False)["input_ids"]
+        diverse_ids = [101] + (diverse_token_ids * 3)[:150]
+
+        degenerate_episode = self._episode(degenerate_ids, degenerate_text)
+        diverse_episode = self._episode(diverse_ids, diverse_text)
+
+        degenerate_result = compute_lm1b_quality_entropy_proxy_reward(
+            degenerate_episode, scorer, special_ids, lambda_entropy=8.0,
+        )
+        diverse_result = compute_lm1b_quality_entropy_proxy_reward(
+            diverse_episode, scorer, special_ids, lambda_entropy=8.0,
+        )
+
+        # Pure -NLL would prefer degenerate (-0.19 > -5.6) -- the combined
+        # reward must reverse this.
+        assert diverse_result["reward"] > degenerate_result["reward"]
+        assert degenerate_result["entropy_ratio"] < 0.1
+        assert diverse_result["entropy_ratio"] > 0.5
+        assert degenerate_result["mode"] == "lm1b_quality_entropy_proxy"
+        assert degenerate_result["is_proxy"] is True
+
+    def test_lambda_entropy_zero_reduces_to_pure_quality_proxy_ordering(self):
+        # Sanity check on the mechanism: with lambda_entropy=0, the combined
+        # reward must reduce to exactly -NLL (the ordering pure -NLL would
+        # give, which is the buggy behavior this mode exists to avoid at
+        # nonzero lambda).
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained("bert-base-uncased")
+        special_ids = resolve_special_ids(tok)
+        scorer = self._FixedNLLScorer()
+        degenerate_ids = [101] + [tok.convert_tokens_to_ids("-")] * 150
+        episode = self._episode(degenerate_ids, "- " * 120)
+        result = compute_lm1b_quality_entropy_proxy_reward(episode, scorer, special_ids, lambda_entropy=0.0)
+        assert result["reward"] == -0.19

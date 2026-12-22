@@ -3,15 +3,28 @@
 LM1B is unconditional -- there is no single ground-truth target for a freely
 generated sequence, so the original slides' `r_task = q(x_S) log p_theta(x_S
 | x_<S)` cannot be computed without an author-supplied estimator for `q`.
-This module implements exactly the three modes the spec allows, each
-labeled with `is_proxy` and a `mode` string so no run can silently claim to
-be the theoretical reward when it is not:
+This module implements the modes the spec allows plus one post-hoc addition,
+each labeled with `is_proxy` and a `mode` string so no run can silently claim
+to be the theoretical reward when it is not:
 
   - `original_task`: requires a caller-supplied `q_estimator` callback;
     fails loudly (not a silent substitute) if none is given.
   - `lm1b_quality_proxy`: negative mean teacher-forced token NLL under a
     frozen external GPT-2-small scorer. An explicit alternative quality
-    proxy, not the theoretical reward.
+    proxy, not the theoretical reward. CAUTION (observed empirically): pure
+    -NLL optimization with no diversity term is exploitable -- a
+    budget-constrained GRPO run on this reward alone collapsed to emitting a
+    single highly-predictable repeated token ("- - - - ..."), which GPT-2
+    scores as near-zero NLL despite being degenerate garbage. Prefer
+    `lm1b_quality_entropy_proxy` for actual training.
+  - `lm1b_quality_entropy_proxy`: `lm1b_quality_proxy` plus a weighted raw
+    token-entropy bonus (`lambda_entropy * entropy_ratio`, entropy computed
+    directly on the generator's own raw output ids via
+    `token_diversity_diagnostics` -- no extra model forward pass), added
+    specifically to make the degenerate repeated-token collapse above
+    strictly worse than normal, non-degenerate text, instead of
+    accidentally the global optimum. Still a proxy, not the theoretical
+    reward.
   - `endpoint_confidence_debug`: mean selected endpoint log-probability
     over a fixed `L-1` denominator. Wiring/gradient-flow test mode only --
     high confidence is not evidence of generation quality.
@@ -24,9 +37,22 @@ from typing import Callable, List, Optional
 import torch
 import torch.nn.functional as F
 
+from scripts.eval.token_diversity import token_diversity_diagnostics
+
 from src.rl.setflow_rollout import EpisodeTrace
 
-REWARD_MODES = ("original_task", "lm1b_quality_proxy", "endpoint_confidence_debug")
+REWARD_MODES = (
+    "original_task", "lm1b_quality_proxy", "lm1b_quality_entropy_proxy",
+    "endpoint_confidence_debug",
+)
+# Calibrated against the empirically observed collapse: the degenerate
+# repeated-token policy scored mean_reward=-0.19 under pure -NLL (entropy_
+# ratio~0), while the healthy multi-budget checkpoint scored ~-5.6 (entropy_
+# ratio~0.9-1.0 for real text). Offsetting that ~5.4-nat gap requires
+# lambda_entropy > 5.4/1.0 ~= 5.4; 8.0 leaves comfortable margin so genuinely
+# diverse text is unambiguously preferred over this specific collapse mode,
+# without being so large it swamps the quality signal entirely.
+DEFAULT_LAMBDA_ENTROPY = 8.0
 
 # Teacher-forced NLL assigned to empty/unscorable generated text: finite,
 # clearly very bad (so it is never confused with a real low-NLL score), and
@@ -153,4 +179,40 @@ def compute_lm1b_quality_proxy_reward(decoded_text: str, scorer: Gpt2SmallScorer
         "mode": "lm1b_quality_proxy",
         "is_proxy": True,
         "mean_nll": nll,
+    }
+
+
+def compute_lm1b_quality_entropy_proxy_reward(
+    episode: EpisodeTrace,
+    scorer: Gpt2SmallScorer,
+    special_ids: set,
+    lambda_entropy: float = DEFAULT_LAMBDA_ENTROPY,
+) -> dict:
+    """`lm1b_quality_proxy` plus a weighted entropy bonus on the generator's
+    OWN raw output tokens (not the GPT-2 scorer's re-tokenization) -- cheap
+    (`token_diversity_diagnostics` is pure tensor arithmetic, no extra model
+    forward pass) and computed on exactly what the controller actually
+    produced. `entropy_ratio` is `entropy_nats / log(vocab_size)` in [0, 1],
+    so `lambda_entropy` is directly comparable across generators/vocab
+    sizes. Added specifically because `lm1b_quality_proxy` alone is
+    exploitable: a policy that emits one highly-predictable repeated token
+    ("- - - - ...") scores near-zero NLL under GPT-2 despite being
+    degenerate -- that same text has entropy_ratio near 0, so a large enough
+    `lambda_entropy` makes it strictly worse than genuinely diverse text with
+    similar or even somewhat higher NLL."""
+    decoded_text = episode.decoded_text if episode.decoded_text is not None else ""
+    nll = scorer.mean_nll_batch([decoded_text])[0]
+    diagnostics = token_diversity_diagnostics(
+        raw_full_ids=episode.raw_full_ids, seed_len=1, special_ids=special_ids,
+    )
+    entropy_ratio = diagnostics["views"]["continuation_no_special_ids"]["ratio"]
+    reward = -nll + lambda_entropy * entropy_ratio
+    return {
+        "reward": reward,
+        "mode": "lm1b_quality_entropy_proxy",
+        "is_proxy": True,
+        "mean_nll": nll,
+        "entropy_ratio": entropy_ratio,
+        "lambda_entropy": lambda_entropy,
+        "repeated_unigram_fraction": diagnostics["repeated_unigram_fraction"],
     }

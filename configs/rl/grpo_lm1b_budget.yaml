@@ -26,7 +26,7 @@ generator:
   num_workers: null  # null defaults to num_gpus; set higher to run multiple workers per GPU (round-robin assignment) when one worker/GPU doesn't saturate compute
 
 policy:
-  hidden_dim: 128
+  hidden_dim: 300  # ~505K params (3*H^2 + 784*H + 1) -- scaled up from the initial 128 (~150K) smoke-scale controller
   num_layers: 1  # reserved for a future shallow-transformer variant; unused by the current MLP architecture
   num_heads: 4   # reserved, see above
   dropout: 0.0
@@ -41,9 +41,10 @@ budget:
   constraint: at_most
 
 reward:
-  mode: lm1b_quality_proxy  # one of: original_task | lm1b_quality_proxy | endpoint_confidence_debug
+  mode: lm1b_quality_entropy_proxy  # one of: original_task | lm1b_quality_proxy | lm1b_quality_entropy_proxy | endpoint_confidence_debug
   scorer_model: gpt2        # locally cached GPT-2-small; never scores at deployment/inference time
   cost_penalty: 0.0         # asserted zero at startup -- no cost term is implemented anywhere in P14
+  lambda_entropy: 8.0       # only used by lm1b_quality_entropy_proxy; see src/rl/budget_rewards.py for calibration rationale
 
 grpo:
   group_size: 4
