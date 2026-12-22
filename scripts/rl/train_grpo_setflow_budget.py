@@ -21,14 +21,21 @@ from scripts.utils import register_useful_resolvers, set_seed
 from src.rl.budget_grpo import BudgetGroupSample, budget_grpo_update
 from src.rl.budget_mask_policy import BudgetMaskPolicy
 from src.rl.budget_rewards import (
+    DEFAULT_H_FLOOR,
     DEFAULT_LAMBDA_ENTROPY,
+    DEFAULT_LAMBDA_H,
+    DEFAULT_LAMBDA_REP4,
+    DEFAULT_MIN_VALID_LENGTH,
     Gpt2SmallScorer,
     compute_endpoint_confidence_debug_reward,
+    compute_lm1b_quality_entropy_floor_reward,
     compute_lm1b_quality_entropy_proxy_reward,
     compute_lm1b_quality_proxy_reward,
     compute_original_task_reward,
+    resolve_special_ids_including_unk,
 )
 from src.rl.parallel_rollout import ParallelRolloutPool
+from src.rl.seeding import derive_group_seeds
 from src.rl.setflow_checkpoint import load_frozen_setflow_generator
 from src.rl.setflow_rollout import run_budget_episode
 
@@ -68,8 +75,9 @@ def _build_reward_fn(cfg: DictConfig, scorer_holder: dict, tokenizer):
             "q_estimator callback wired in by the caller of this script "
             "(no CLI-level default is provided, since synthesizing one "
             "would misrepresent the theoretical reward). Use "
-            "'lm1b_quality_entropy_proxy' or 'endpoint_confidence_debug' for "
-            "a runnable, explicitly-labeled-as-proxy alternative."
+            "'lm1b_quality_entropy_floor', 'lm1b_quality_entropy_proxy', or "
+            "'endpoint_confidence_debug' for a runnable, explicitly-labeled-"
+            "as-proxy alternative."
         )
     elif mode == "lm1b_quality_proxy":
         log.warning(
@@ -91,6 +99,22 @@ def _build_reward_fn(cfg: DictConfig, scorer_holder: dict, tokenizer):
                 scorer_holder["scorer"] = Gpt2SmallScorer(device="cuda", model_name=cfg.reward.scorer_model)
             return compute_lm1b_quality_entropy_proxy_reward(
                 episode, scorer_holder["scorer"], special_ids, lambda_entropy=lambda_entropy,
+            )
+        return reward_fn
+    elif mode == "lm1b_quality_entropy_floor":
+        special_ids = resolve_special_ids_including_unk(tokenizer)
+        sep_id = getattr(tokenizer, "sep_token_id", None)
+        lambda_h = float(cfg.reward.get("lambda_h", DEFAULT_LAMBDA_H))
+        h_floor = float(cfg.reward.get("h_floor", DEFAULT_H_FLOOR))
+        lambda_rep4 = float(cfg.reward.get("lambda_rep4", DEFAULT_LAMBDA_REP4))
+        min_valid_length = int(cfg.reward.get("min_valid_length", DEFAULT_MIN_VALID_LENGTH))
+        def reward_fn(episode, decoded_text):
+            if "scorer" not in scorer_holder:
+                scorer_holder["scorer"] = Gpt2SmallScorer(device="cuda", model_name=cfg.reward.scorer_model)
+            return compute_lm1b_quality_entropy_floor_reward(
+                episode, scorer_holder["scorer"], special_ids, sep_id=sep_id,
+                lambda_h=lambda_h, h_floor=h_floor, lambda_rep4=lambda_rep4,
+                min_valid_length=min_valid_length,
             )
         return reward_fn
     elif mode == "endpoint_confidence_debug":
@@ -226,22 +250,27 @@ def _run_training_loop(cfg, policy, optimizer, pool, model, tokenizer, loaded, r
     for _ in range(cfg.grpo.num_updates):
         step = global_step + 1
         groups = []
-        for _ in range(cfg.grpo.groups_per_update):
+        for group_index in range(cfg.grpo.groups_per_update):
             H = random.choice(train_rounds)
             B = loaded.model.num_flow_steps * H
-            seed_base = step * 100_000 + H * 1000
+            # Single source of truth for seed derivation (src.rl.seeding) --
+            # both the serial and pooled branches below consume the exact
+            # same precomputed (gen_seed, mask_seed) pairs, so there is no
+            # risk of the two paths drifting out of sync with each other,
+            # and distinct `group_index` values (relevant once
+            # groups_per_update > 1) can never collide even if two groups
+            # in the same update happen to sample the same H.
+            seed_pairs = derive_group_seeds(cfg.seed, step, group_index, H, cfg.grpo.group_size)
 
             if pool is not None:
                 policy_state_dict_cpu = {k: v.detach().cpu() for k, v in policy.state_dict().items()}
-                episodes = pool.run_group(policy_state_dict_cpu, cfg.grpo.group_size, B, seed_base)
+                episodes = pool.run_group(policy_state_dict_cpu, B, seed_pairs)
             else:
                 episodes = []
-                for g in range(cfg.grpo.group_size):
+                for gen_seed, mask_seed in seed_pairs:
                     def action_fn(scalars, token_embeds, b, h_eff, rng, _policy=policy):
                         return _policy.sample_action(scalars, token_embeds, b, h_eff, rng)
 
-                    gen_seed = seed_base + g * 7 + 1
-                    mask_seed = seed_base + g * 7 + 2
                     episode = run_budget_episode(
                         model, budget_B=B, action_fn=action_fn,
                         num_flow_steps=loaded.model.num_flow_steps,
@@ -260,6 +289,7 @@ def _run_training_loop(cfg, policy, optimizer, pool, model, tokenizer, loaded, r
         stats = budget_grpo_update(
             policy, optimizer, groups,
             clip_eps=cfg.grpo.clip_eps, max_grad_norm=cfg.grpo.max_grad_norm, eps_a=cfg.grpo.eps_a,
+            epochs=cfg.grpo.epochs,
         )
         global_step += 1
 
