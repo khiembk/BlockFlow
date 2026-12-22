@@ -1,0 +1,128 @@
+"""Multi-GPU rollout parallelism for P14 Stage 2 (post-smoke speed
+optimization, not part of the original mandatory spec).
+
+Does NOT batch trajectories together (the frozen generator's
+`SetFlow.generate()`/`_solve_candidates` are hard-asserted/written for
+`batch_size=1`, and the G group members generally have DIFFERENT active-set
+sizes at the same round index since each makes its own independent
+stochastic mask decision -- true batching would require new padding/masking
+machinery and risks subtly changing generation behavior). Instead, this runs
+multiple INDEPENDENT `batch_size=1` rollouts concurrently across GPUs, each
+through the exact same unmodified `run_budget_episode` code path already
+validated by the P14 smoke test.
+
+One persistent worker process per GPU, each loading its own copy of the
+frozen generator exactly once at startup (via the same
+`load_frozen_setflow_generator` used everywhere else in P14). Workers pull
+rollout tasks from a shared queue (natural load balancing -- whichever
+worker finishes first picks up the next task) and return completed
+`EpisodeTrace` objects, which are already CPU-resident
+(`setflow_rollout._extract_observation` detaches everything to CPU by
+design), so they pickle across the process boundary cleanly. The policy
+itself is never constructed as a shared/duplicated training object across
+workers -- each worker only loads the CURRENT policy weights (a small
+state_dict, sent per task) for inference-only `sample_action` calls; the
+GRPO update always happens once, in the main process, on the one true
+policy/optimizer.
+"""
+import multiprocessing as mp
+
+import torch
+
+from src.rl.budget_mask_policy import BudgetMaskPolicy
+from src.rl.setflow_checkpoint import load_frozen_setflow_generator
+from src.rl.setflow_rollout import run_budget_episode
+
+
+def _worker_loop(
+    gpu_index, checkpoint_path, config_path, expected_batch,
+    num_flow_steps, time_schedule, policy_kwargs, task_queue, result_queue,
+):
+    torch.cuda.set_device(gpu_index)
+    device = f"cuda:{gpu_index}"
+    name = torch.cuda.get_device_name(device)
+    if "A40" not in name:
+        result_queue.put(("__worker_error__", f"device cuda:{gpu_index} reports as {name!r}, not an A40"))
+        return
+
+    loaded = load_frozen_setflow_generator(
+        checkpoint_path, config_path=config_path, expected_batch=expected_batch, device=device,
+    )
+    model, tokenizer = loaded.model, loaded.tokenizer
+    policy = BudgetMaskPolicy(**policy_kwargs)
+    policy.eval()
+
+    while True:
+        task = task_queue.get()
+        if task is None:
+            break
+        task_id, policy_state_dict, budget_B, gen_seed, mask_seed = task
+        try:
+            policy.load_state_dict(policy_state_dict)
+
+            def action_fn(scalars, token_embeds, b, h_eff, rng, _policy=policy):
+                return _policy.sample_action(scalars, token_embeds, b, h_eff, rng)
+
+            episode = run_budget_episode(
+                model, budget_B=budget_B, action_fn=action_fn,
+                num_flow_steps=num_flow_steps, time_schedule=time_schedule,
+                device=device, generator_seed=gen_seed, mask_seed=mask_seed,
+                decode_fn=lambda ids: tokenizer.decode(ids, skip_special_tokens=True),
+            )
+            result_queue.put((task_id, episode))
+        except Exception as e:  # noqa: BLE001 -- surface worker exceptions to the main process rather than hanging it
+            result_queue.put((task_id, e))
+
+
+class ParallelRolloutPool:
+    def __init__(
+        self, num_gpus, checkpoint_path, config_path, expected_batch,
+        num_flow_steps, time_schedule, policy_kwargs,
+    ):
+        if num_gpus > torch.cuda.device_count():
+            raise ValueError(
+                f"Requested num_gpus={num_gpus} but only "
+                f"{torch.cuda.device_count()} CUDA device(s) are visible."
+            )
+        ctx = mp.get_context("spawn")
+        self.task_queue = ctx.Queue()
+        self.result_queue = ctx.Queue()
+        self.workers = []
+        for gpu_index in range(num_gpus):
+            p = ctx.Process(
+                target=_worker_loop,
+                args=(
+                    gpu_index, checkpoint_path, config_path, expected_batch,
+                    num_flow_steps, time_schedule, policy_kwargs,
+                    self.task_queue, self.result_queue,
+                ),
+                daemon=True,
+            )
+            p.start()
+            self.workers.append(p)
+
+    def run_group(self, policy_state_dict, group_size, budget_B, seed_base):
+        for g in range(group_size):
+            gen_seed = seed_base + g * 7 + 1
+            mask_seed = seed_base + g * 7 + 2
+            self.task_queue.put((g, policy_state_dict, budget_B, gen_seed, mask_seed))
+
+        results = {}
+        for _ in range(group_size):
+            task_id, payload = self.result_queue.get()
+            if task_id == "__worker_error__":
+                self.shutdown()
+                raise RuntimeError(f"Rollout worker failed to start: {payload}")
+            if isinstance(payload, Exception):
+                self.shutdown()
+                raise RuntimeError(f"Rollout worker raised during task {task_id}: {payload}") from payload
+            results[task_id] = payload
+        return [results[g] for g in range(group_size)]
+
+    def shutdown(self):
+        for _ in self.workers:
+            self.task_queue.put(None)
+        for p in self.workers:
+            p.join(timeout=30)
+            if p.is_alive():
+                p.terminate()

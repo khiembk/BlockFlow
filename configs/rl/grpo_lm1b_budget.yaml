@@ -1,0 +1,66 @@
+# P14 Stage 2: budget-conditioned binary-mask GRPO controller over a frozen
+# P11 LM1B SetFlow generator (ba130000, 146.97M params). The generator is
+# NEVER retrained here -- only `policy` (the budget-conditioned controller)
+# is optimized. See `scripts/rl/train_grpo_setflow_budget.py`.
+#
+# `generator.config_path` is optional: if omitted or unreadable, the loader
+# falls back to the config embedded directly inside the Composer checkpoint
+# (`state.integrations.huggingface.model.config`), which is the literal
+# resolved Hydra config captured at training time, not a synthesized
+# default. See `src/rl/setflow_checkpoint.py`.
+
+run_name: ???
+seed: 1234
+output_dir: ${cwd:}/outputs/p14/${run_name}
+resume_from: null  # path to a previously-saved policy_step*.pt to resume policy/optimizer/RNG/global_step from
+
+generator:
+  checkpoint_path: ???
+  config_path: null
+  expected_batch: 130000
+  num_flow_steps: 16
+  time_schedule: uniform_physical
+  token_decode: argmax
+  frozen: true
+  num_gpus: 1  # >1 runs group members as independent batch_size=1 rollouts across N persistent per-GPU workers (no batching, no generator changes)
+
+policy:
+  hidden_dim: 128
+  num_layers: 1  # reserved for a future shallow-transformer variant; unused by the current MLP architecture
+  num_heads: 4   # reserved, see above
+  dropout: 0.0
+  use_budget_prior: true
+  mask_distribution: nonempty_bernoulli
+
+budget:
+  train_rounds: [4, 8, 16, 32]
+  sample_distribution: uniform
+  test_rounds_seen: [4, 8, 16, 32, 64, 96]
+  test_rounds_unseen: [6, 12, 24, 48, 80, 112]
+  constraint: at_most
+
+reward:
+  mode: lm1b_quality_proxy  # one of: original_task | lm1b_quality_proxy | endpoint_confidence_debug
+  scorer_model: gpt2        # locally cached GPT-2-small; never scores at deployment/inference time
+  cost_penalty: 0.0         # asserted zero at startup -- no cost term is implemented anywhere in P14
+
+grpo:
+  group_size: 4
+  groups_per_update: 1
+  epochs: 1
+  policy_lr: 1.0e-4
+  clip_eps: 0.2
+  max_grad_norm: 1.0
+  eps_a: 1.0e-4
+  num_updates: 1000  # provisional -- run the 50-update pilot first, see docs/p14_stage2_budget_grpo.md
+
+logging:
+  log_every: 10
+  save_every: 100
+  eval_every: 100
+
+hydra:
+  run:
+    dir: ${output_dir}
+  job:
+    chdir: true
