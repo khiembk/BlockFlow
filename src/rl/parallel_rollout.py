@@ -114,10 +114,15 @@ class ParallelRolloutPool:
             p.start()
             self.workers.append(p)
 
-    def run_group(self, policy_state_dict, group_size, budget_B, seed_base):
-        for g in range(group_size):
-            gen_seed = seed_base + g * 7 + 1
-            mask_seed = seed_base + g * 7 + 2
+    def run_group(self, policy_state_dict, budget_B, seed_pairs):
+        """`seed_pairs`: `[(gen_seed, mask_seed), ...]`, one pair per group
+        member -- callers (both the serial and pooled branches in
+        `train_grpo_setflow_budget.py`) must derive these via the shared
+        `src.rl.seeding.derive_group_seeds` so both execution paths use the
+        IDENTICAL seed mapping; this method no longer invents its own
+        offset formula from a single `seed_base`."""
+        group_size = len(seed_pairs)
+        for g, (gen_seed, mask_seed) in enumerate(seed_pairs):
             self.task_queue.put((g, policy_state_dict, budget_B, gen_seed, mask_seed))
 
         results = {}
