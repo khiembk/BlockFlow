@@ -77,18 +77,31 @@ def _worker_loop(
 class ParallelRolloutPool:
     def __init__(
         self, num_gpus, checkpoint_path, config_path, expected_batch,
-        num_flow_steps, time_schedule, policy_kwargs,
+        num_flow_steps, time_schedule, policy_kwargs, num_workers=None,
     ):
+        """`num_workers` (default `num_gpus`) can exceed `num_gpus`: workers
+        are assigned round-robin to GPUs (`worker_idx % num_gpus`), so
+        multiple independent `batch_size=1` rollout processes can share one
+        device. Each `_solve_candidates` call only occupies the GPU briefly
+        (small tensors, short kernel launches) -- a single worker per device
+        often leaves real compute headroom unused (observed ~50-57%
+        utilization with one worker/GPU), so 2+ workers per GPU can improve
+        throughput without touching the generator's own code path at all.
+        Useful parallelism is still capped by how many rollout tasks are
+        in flight at once (`group_size`, typically 4) -- more workers than
+        that sit idle within a single training step."""
         if num_gpus > torch.cuda.device_count():
             raise ValueError(
                 f"Requested num_gpus={num_gpus} but only "
                 f"{torch.cuda.device_count()} CUDA device(s) are visible."
             )
+        num_workers = num_workers or num_gpus
         ctx = mp.get_context("spawn")
         self.task_queue = ctx.Queue()
         self.result_queue = ctx.Queue()
         self.workers = []
-        for gpu_index in range(num_gpus):
+        for worker_idx in range(num_workers):
+            gpu_index = worker_idx % num_gpus
             p = ctx.Process(
                 target=_worker_loop,
                 args=(

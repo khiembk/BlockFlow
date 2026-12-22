@@ -86,19 +86,23 @@ def _build_reward_fn(cfg: DictConfig, scorer_holder: dict):
 def main(cfg: DictConfig) -> None:
     set_seed(cfg.seed)
     num_gpus = int(cfg.generator.num_gpus)
-    if num_gpus <= 1:
+    num_workers = int(cfg.generator.num_workers) if cfg.generator.num_workers else num_gpus
+    use_pool = num_gpus > 1 or num_workers > 1
+    if not use_pool:
         device = "cuda" if torch.cuda.is_available() else "cpu"
         _assert_allocated_a40(device)
     else:
-        # Multi-GPU: every actual generator forward pass happens inside a
-        # worker process pinned to its own device (see
-        # `src/rl/parallel_rollout.py`); the main process never runs the
-        # generator itself, so `device` here is only used to size/verify the
-        # setup, not to place any model.
+        # Pooled rollouts (>1 GPU and/or >1 worker): every actual generator
+        # forward pass happens inside a worker process pinned to its own
+        # device (see `src/rl/parallel_rollout.py`); the main process never
+        # runs the generator itself, so `device` here is only used to
+        # size/verify the setup, not to place any model.
         if not torch.cuda.is_available():
-            raise RuntimeError("generator.num_gpus > 1 requires CUDA to be available.")
+            raise RuntimeError("generator.num_gpus/num_workers > 1 requires CUDA to be available.")
         if num_gpus > torch.cuda.device_count():
             raise ValueError(f"generator.num_gpus={num_gpus} but only {torch.cuda.device_count()} GPU(s) visible.")
+        if num_workers < num_gpus:
+            raise ValueError(f"generator.num_workers={num_workers} must be >= generator.num_gpus={num_gpus}.")
         for gpu_index in range(num_gpus):
             _assert_allocated_a40(f"cuda:{gpu_index}")
         device = "cuda:0"
@@ -120,7 +124,7 @@ def main(cfg: DictConfig) -> None:
     # independently inside each worker process below. For num_gpus==1, this
     # IS the generator used for rollouts (unchanged from the validated
     # single-GPU path).
-    metadata_device = device if num_gpus <= 1 else "cpu"
+    metadata_device = device if not use_pool else "cpu"
     log.info("Loading frozen generator from %s (device=%s)", cfg.generator.checkpoint_path, metadata_device)
     loaded = load_frozen_setflow_generator(
         checkpoint_path=cfg.generator.checkpoint_path,
@@ -154,10 +158,11 @@ def main(cfg: DictConfig) -> None:
     optimizer = torch.optim.AdamW(policy.parameters(), lr=cfg.grpo.policy_lr)
 
     pool = None
-    if num_gpus > 1:
-        log.info("Starting %d per-GPU rollout workers", num_gpus)
+    if use_pool:
+        log.info("Starting %d rollout workers across %d GPU(s)", num_workers, num_gpus)
         pool = ParallelRolloutPool(
             num_gpus=num_gpus,
+            num_workers=num_workers,
             checkpoint_path=cfg.generator.checkpoint_path,
             config_path=cfg.generator.config_path,
             expected_batch=cfg.generator.expected_batch,

@@ -23,6 +23,7 @@ generator:
   token_decode: argmax
   frozen: true
   num_gpus: 1  # >1 runs group members as independent batch_size=1 rollouts across N persistent per-GPU workers (no batching, no generator changes)
+  num_workers: null  # null defaults to num_gpus; set higher to run multiple workers per GPU (round-robin assignment) when one worker/GPU doesn't saturate compute
 
 policy:
   hidden_dim: 128
