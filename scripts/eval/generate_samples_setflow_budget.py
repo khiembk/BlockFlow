@@ -25,9 +25,32 @@ from scripts.eval.generate_samples_setflow import resolve_special_ids
 from scripts.eval.token_diversity import token_diversity_diagnostics
 from src.rl.budget_mask_policy import BudgetMaskPolicy, nonempty_bernoulli_logprob
 from src.rl.setflow_checkpoint import load_frozen_setflow_generator
-from src.rl.setflow_rollout import run_budget_episode
+from src.rl.setflow_rollout import run_budget_episode, run_local_window_episode
 
-METHODS = ("native", "random", "confidence_topk", "left_to_right", "learned")
+METHODS = ("native", "random", "confidence_topk", "left_to_right", "learned", "local")
+
+
+def _aggregate_forced_final_stats(forced_committed_sizes: list) -> dict:
+    """P14a: `forced_committed_sizes` is `[(is_forced, committed_size), ...]`
+    for every round of one episode. Separates NATURAL singleton finishes
+    (only one position was active -- a trivial, meaningless-to-flag case)
+    from MULTI-TOKEN budget-forced finishes (b==1 forced committing several
+    positions at once) -- conflating the two into one "forced_final_rate"
+    number (the previous convention) hides which kind actually occurred.
+    For a FIXED schedule (e.g. this module's local-window arms, where every
+    round commits exactly the planned `k=ceil(A/b)`), a multi-token final
+    round is an intentional, expected part of the schedule, not evidence of
+    anything going wrong -- report it, do not interpret it alone as a
+    failure."""
+    forced_sizes = [sz for is_forced, sz in forced_committed_sizes if is_forced]
+    return {
+        "num_rounds": len(forced_committed_sizes),
+        "num_forced_rounds": len(forced_sizes),
+        "num_natural_singleton_forced": sum(1 for sz in forced_sizes if sz == 1),
+        "num_multi_token_forced_final": sum(1 for sz in forced_sizes if sz > 1),
+        "forced_rate": len(forced_sizes) / max(len(forced_committed_sizes), 1),
+        "final_round_size": forced_committed_sizes[-1][1] if forced_committed_sizes else 0,
+    }
 
 
 def _cardinality_for_round(num_active: int, b: int) -> int:
@@ -118,16 +141,46 @@ def _run_budgeted(model, tokenizer, seed: int, budget_B: int, method: str, polic
         generator_seed=seed, mask_seed=seed + 1_000_000,
         decode_fn=lambda ids: tokenizer.decode(ids, skip_special_tokens=True),
     )
-    forced_rounds = sum(1 for r in trace.rounds if r.is_forced)
     subset_sizes = [int(r.mask.sum()) for r in trace.rounds]
+    forced_stats = _aggregate_forced_final_stats([(r.is_forced, int(r.mask.sum())) for r in trace.rounds])
     return {
         "seed": seed, "raw_full_ids": trace.raw_full_ids, "decoded_text": trace.decoded_text,
         "nfe": trace.actual_nfe, "num_rounds": trace.actual_rounds, "method": method,
         "requested_budget_nfe": budget_B, "requested_H": trace.requested_H,
         "effective_H": trace.effective_H, "budget_feasible": trace.actual_nfe <= budget_B,
-        "forced_final_rate": forced_rounds / max(trace.actual_rounds, 1),
+        "forced_final_rate": forced_stats["forced_rate"],  # kept for backward compat with earlier output consumers
+        "forced_final_stats": forced_stats,
         "mean_subset_size": sum(subset_sizes) / max(len(subset_sizes), 1),
         "max_subset_size": max(subset_sizes) if subset_sizes else 0,
+        "elapsed_sec": trace.elapsed_sec,
+    }
+
+
+def _run_local(model, tokenizer, seed: int, H: int, W: int) -> dict:
+    trace = run_local_window_episode(
+        model, H=H, W=W, num_flow_steps=model.num_flow_steps, time_schedule="uniform_physical",
+        device=next(model.parameters()).device.type,
+        generator_seed=seed, selector_seed=seed + 2_000_000,
+        decode_fn=lambda ids: tokenizer.decode(ids, skip_special_tokens=True),
+    )
+    subset_sizes = [len(r.committed_positions) for r in trace.rounds]
+    forced_stats = _aggregate_forced_final_stats(
+        [(r.b_before == 1, len(r.committed_positions)) for r in trace.rounds]
+    )
+    budget_nfe = model.num_flow_steps * H
+    return {
+        "seed": seed, "raw_full_ids": trace.raw_full_ids, "decoded_text": trace.decoded_text,
+        "nfe": trace.actual_nfe, "num_rounds": trace.actual_rounds, "method": "local",
+        "requested_budget_nfe": budget_nfe, "requested_H": trace.requested_H,
+        "effective_H": trace.effective_H, "window": W,
+        "budget_feasible": trace.actual_nfe <= budget_nfe,
+        "forced_final_rate": forced_stats["forced_rate"],
+        "forced_final_stats": forced_stats,
+        "mean_subset_size": sum(subset_sizes) / max(len(subset_sizes), 1),
+        "max_subset_size": max(subset_sizes) if subset_sizes else 0,
+        "total_rejections": trace.total_rejections,
+        "total_fallback_rounds": trace.total_fallback_rounds,
+        "fallback_rate": trace.total_fallback_rounds / max(trace.actual_rounds, 1),
         "elapsed_sec": trace.elapsed_sec,
     }
 
@@ -142,6 +195,7 @@ def main() -> None:
     budget_group.add_argument("--budget-nfe", type=int, default=None)
     budget_group.add_argument("--budget-rounds", type=int, default=None, help="H; B=16*H")
     parser.add_argument("--method", required=True, choices=METHODS)
+    parser.add_argument("--window", type=int, default=None, help="W, required for --method=local")
     parser.add_argument("--base-seed", type=int, default=1234)
     parser.add_argument("--num-samples", type=int, default=150)
     parser.add_argument("--output-path", required=True)
@@ -152,6 +206,12 @@ def main() -> None:
         parser.error("--budget-nfe or --budget-rounds is required unless --method=native")
     if args.budget_nfe is not None and args.budget_rounds is not None:
         parser.error("--budget-nfe and --budget-rounds are mutually exclusive")
+    if args.method == "local" and args.window is None:
+        parser.error("--window is required for --method=local")
+    if args.method != "local" and args.window is not None:
+        parser.error("--window is only valid for --method=local")
+    if args.method == "local" and args.budget_rounds is None:
+        parser.error("--budget-rounds (H) is required for --method=local (not --budget-nfe)")
 
     loaded = load_frozen_setflow_generator(
         checkpoint_path=args.checkpoint_path, config_path=args.config_path,
@@ -166,6 +226,19 @@ def main() -> None:
     policy = None
     if args.method == "learned":
         payload = torch.load(args.policy_checkpoint, map_location=args.device, weights_only=False)
+        # P14a: validate generator identity before trusting this policy
+        # checkpoint at all -- a policy trained against a DIFFERENT
+        # generator checkpoint is not meaningfully evaluable against this
+        # one (its learned mask behavior was calibrated to different
+        # weights entirely).
+        trained_sha256 = payload.get("generator_checkpoint_sha256")
+        if trained_sha256 is not None and trained_sha256 != loaded.checkpoint_sha256:
+            raise ValueError(
+                f"--policy-checkpoint={args.policy_checkpoint!r} was trained "
+                f"against generator sha256={trained_sha256!r}, but this run "
+                f"loaded sha256={loaded.checkpoint_sha256!r} -- refusing to "
+                f"evaluate a learned policy against a mismatched generator."
+            )
         token_embed_dim = model.backbone.vocab_embed.embedding.shape[-1]
         policy_cfg = payload.get("resolved_config", {}).get("policy", {})
         # Policy stays on CPU -- rollout observations are CPU tensors by
@@ -185,6 +258,8 @@ def main() -> None:
         seed = args.base_seed + i
         if args.method == "native":
             record = _run_native(model, tokenizer, seed, budget_B)
+        elif args.method == "local":
+            record = _run_local(model, tokenizer, seed, H=args.budget_rounds, W=args.window)
         else:
             record = _run_budgeted(model, tokenizer, seed, budget_B, args.method, policy=policy)
         record["generator_checkpoint_sha256"] = loaded.checkpoint_sha256

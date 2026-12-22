@@ -16,6 +16,7 @@ sees `b` before each solve, decrements after committing. `b == 1` or
 stochastic decision, logprob fixed at 0.0 and excluded from updates).
 """
 import math
+import random as _random
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from typing import Callable, List, Optional
 import torch
 
 from src.denoiser.setflow import SetFlow
+from src.rl.local_window import assert_initial_state_feasible, eligible_positions, sample_feasible_local_subset
 
 NUM_SCALAR_FEATURES = 12
 
@@ -306,4 +308,180 @@ def run_budget_episode(
         mask_seed=mask_seed,
         elapsed_sec=time.time() - t_start,
         decoded_text=decoded_text,
+    )
+
+
+# ---------------------------------------------------------------------------
+# P14a: local-window candidate-restriction experiment (spec section 2).
+#
+# A SEPARATE, evaluation-only code path -- does not modify `run_budget_episode`
+# above, `SetFlow.generate()`, or any existing baseline. Tests whether
+# restricting which positions `_solve_candidates` is even ASKED about (not
+# just which get committed) changes coherence/repetition/latency at an
+# otherwise-identical commit schedule (same k=ceil(A/b) as the existing
+# random all-active baseline). No learned policy, no reward, no logprob --
+# positions are chosen by uniform random sampling only (`src.rl.local_window`),
+# subject to a feasibility guard that prevents the window constraint from
+# ever stranding a position (see that module for the full contract).
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class LocalWindowRoundRecord:
+    round_idx: int
+    b_before: int
+    W: int
+    eligible_positions: List[int]
+    committed_positions: List[int]
+    rejections: int
+    used_fallback: bool
+    nfe_delta: int
+
+
+@dataclass
+class LocalWindowEpisodeTrace:
+    raw_full_ids: List[int]
+    reveal_order: List[int]
+    rounds: List[LocalWindowRoundRecord]
+    requested_H: int
+    effective_H: int
+    W: int
+    actual_rounds: int
+    actual_nfe: int
+    generator_seed: Optional[int]
+    selector_seed: Optional[int]
+    elapsed_sec: float
+    decoded_text: Optional[str] = None
+    total_rejections: int = 0
+    total_fallback_rounds: int = 0
+
+
+def run_local_window_episode(
+    model: SetFlow,
+    H: int,
+    W: int,
+    num_flow_steps: int = 16,
+    time_schedule: str = "uniform_physical",
+    device: str = "cuda",
+    generator_seed: Optional[int] = None,
+    selector_seed: Optional[int] = None,
+    decode_fn: Optional[Callable[[List[int]], str]] = None,
+    max_retries: int = 50,
+) -> LocalWindowEpisodeTrace:
+    """Runs one complete local-window episode from BOS. `H` is given
+    directly (not derived from an NFE cap) -- this experiment's arms are
+    defined by fixed `H` values (32, 64) with `W` restricting the SOLVE
+    candidate set, not the budget semantics of the learned-policy path.
+
+    RNG: `generator_seed` seeds the GLOBAL torch RNG once before the loop
+    (identical convention to `run_budget_episode`'s `base_seed`).
+    `selector_seed` seeds an INDEPENDENT `random.Random` instance used only
+    by `sample_feasible_local_subset` -- deliberately a different RNG class
+    (`random.Random`, not `torch.Generator`) and a different parameter name
+    from `run_budget_episode`'s `mask_seed`, per spec: "Keep this
+    fixed-cardinality evaluation separate from the learned nonempty
+    Bernoulli sampler and its log probability." Different candidate shapes
+    between this arm and the all-active control consume `torch.randn`
+    noise differently, so matching `generator_seed` values across arms does
+    NOT imply identical per-position noise -- only that both start from the
+    same seed.
+    """
+    t_start = time.time()
+    length = model.length
+
+    requested_H = H
+    effective_H = min(H, length - 1)
+    if effective_H < 1:
+        raise ValueError(f"Effective H={effective_H} < 1: infeasible.")
+
+    assert_initial_state_feasible(length, effective_H, W)
+
+    device_t = torch.device(device)
+    if generator_seed is not None:
+        torch.manual_seed(generator_seed)
+    rng = _random.Random(selector_seed)
+
+    canvas = torch.empty(length, dtype=torch.long, device=device_t)
+    known = torch.zeros(length, dtype=torch.bool, device=device_t)
+    canvas[0] = model.bos_token_id
+    known[0] = True
+    reveal_order: List[int] = [0]
+    U = set(range(1, length))
+
+    rounds: List[LocalWindowRoundRecord] = []
+    b = effective_H
+    round_idx = 0
+    total_rejections = 0
+    total_fallback_rounds = 0
+
+    with count_generator_calls(model) as counter, torch.no_grad():
+        while U:
+            elig = eligible_positions(U, W)
+            committed, stats = sample_feasible_local_subset(U, W, b, rng, max_retries=max_retries)
+
+            clean_ids = canvas[reveal_order].unsqueeze(0)
+            clean_positions_t = torch.tensor(reveal_order, device=device_t, dtype=torch.long).unsqueeze(0)
+            eligible_positions_t = torch.tensor(elig, device=device_t, dtype=torch.long).unsqueeze(0)
+
+            nfe_before = counter.count
+            q = model._solve_candidates(
+                clean_ids, clean_positions_t, eligible_positions_t,
+                num_flow_steps, time_schedule=time_schedule,
+            )
+            nfe_delta = counter.count - nfe_before
+            assert nfe_delta == num_flow_steps, (
+                f"expected exactly {num_flow_steps} generator calls for this "
+                f"solve, measured {nfe_delta}"
+            )
+            assert q.shape[1] <= W, f"solver received {q.shape[1]} candidates, exceeding window W={W}"
+
+            argmax_ids = q.detach()[0].argmax(dim=-1)  # (len(elig),)
+            local_index = {pos: i for i, pos in enumerate(elig)}
+            committed_t = torch.tensor(sorted(committed), device=device_t, dtype=torch.long)
+            committed_local_idx = [local_index[p] for p in sorted(committed)]
+            canvas[committed_t] = argmax_ids[committed_local_idx]
+            known[committed_t] = True
+            reveal_order.extend(sorted(committed))
+            U -= set(committed)
+
+            total_rejections += stats["rejections"]
+            total_fallback_rounds += int(stats["used_fallback"])
+
+            rounds.append(
+                LocalWindowRoundRecord(
+                    round_idx=round_idx, b_before=b, W=W,
+                    eligible_positions=elig, committed_positions=sorted(committed),
+                    rejections=stats["rejections"], used_fallback=stats["used_fallback"],
+                    nfe_delta=nfe_delta,
+                )
+            )
+            round_idx += 1
+            b = max(b - 1, 0)
+
+        total_nfe = counter.count
+
+    assert bool(known.all()), "generation finished with unresolved positions"
+    assert len(reveal_order) == len(set(reveal_order)) == length, (
+        "reveal order must cover every position exactly once"
+    )
+    assert total_nfe == num_flow_steps * len(rounds), "actual NFE must equal 16 * number of solves"
+
+    raw_full_ids = canvas.detach().cpu().tolist()
+    decoded_text = decode_fn(raw_full_ids[1:]) if decode_fn is not None else None
+
+    return LocalWindowEpisodeTrace(
+        raw_full_ids=raw_full_ids,
+        reveal_order=list(reveal_order),
+        rounds=rounds,
+        requested_H=requested_H,
+        effective_H=effective_H,
+        W=W,
+        actual_rounds=len(rounds),
+        actual_nfe=total_nfe,
+        generator_seed=generator_seed,
+        selector_seed=selector_seed,
+        elapsed_sec=time.time() - t_start,
+        decoded_text=decoded_text,
+        total_rejections=total_rejections,
+        total_fallback_rounds=total_fallback_rounds,
     )
