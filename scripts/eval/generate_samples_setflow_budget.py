@@ -192,6 +192,63 @@ def _make_adaptive_action_fn(policy: BudgetMaskPolicy):
     return action_fn
 
 
+EMBEDDING_INTERVENTIONS = ("none", "zero", "permuted", "random_position")
+
+
+def _make_intervention_action_fn(policy: BudgetMaskPolicy, intervention: str, seed: int):
+    """P14d section 4: eval-ONLY interventions on the learned adaptive
+    policy's action selection, each isolating one input the policy could be
+    exploiting. All three change ONLY what is handed to the policy AFTER
+    candidates are already generated -- generator ids, scalar features, and
+    candidate order (E, ascending absolute position) are untouched, and the
+    generator's own RNG stream is never touched (only a dedicated,
+    intervention-only RNG, seeded independently of both `generator_seed` and
+    `mask_seed`, is used here).
+
+    - "zero": token_embeds replaced with zeros -- removes all direct token-
+      identity information from the policy's input (it can only use the
+      scalar features: confidence/entropy/margin/position/budget).
+    - "permuted": token_embeds for the n eligible candidates are shuffled
+      among themselves via the dedicated RNG -- breaks the (position,
+      token-identity) association without changing which embeddings exist.
+    - "random_position": the policy's own feasible mask is sampled NORMALLY
+      (so its chosen SIZE m is unchanged), but which optional positions are
+      turned on is then redrawn uniformly at random (keeping all r mandatory
+      positions committed) -- isolates "how many to commit" (learned) from
+      "which ones" (replaced with uniform random).
+    """
+    if intervention not in EMBEDDING_INTERVENTIONS:
+        raise ValueError(f"intervention={intervention!r} must be one of {EMBEDDING_INTERVENTIONS}")
+    intervention_rng = torch.Generator(device="cpu")
+    intervention_rng.manual_seed(seed + 5_000_000)  # disjoint from generator_seed, mask_seed(+3e6)
+
+    def action_fn(scalars, token_embeds, b, H, A, r, n, rng):
+        if intervention == "zero":
+            token_embeds = torch.zeros_like(token_embeds)
+        elif intervention == "permuted":
+            perm = torch.randperm(n, generator=intervention_rng)
+            token_embeds = token_embeds[perm]
+
+        mask, logprob = policy.sample_adaptive_action(scalars, token_embeds, b, H, A, r, n, rng)
+
+        if intervention == "random_position":
+            m = int(mask.sum().item())
+            m = max(m, r)  # the r mandatory positions are always committed regardless of m
+            new_mask = torch.zeros(n, dtype=torch.bool)
+            new_mask[:r] = True
+            num_optional_on = m - r
+            if num_optional_on > 0 and n > r:
+                optional_idx = torch.arange(r, n)
+                choice = optional_idx[torch.randperm(n - r, generator=intervention_rng)[:num_optional_on]]
+                new_mask[choice] = True
+            mask = new_mask
+            logprob = torch.tensor(0.0)  # eval-only intervention -- not used for any gradient/GRPO update
+
+        return mask, logprob
+
+    return action_fn
+
+
 def adaptive_trace_to_record(trace, seed: int, H: int, W: int, num_flow_steps: int) -> dict:
     """P14c: converts a `LocalAdaptiveEpisodeTrace` (from either a direct
     `run_local_adaptive_episode` call OR a `ParallelRolloutPool.run_group`
@@ -229,15 +286,24 @@ def adaptive_trace_to_record(trace, seed: int, H: int, W: int, num_flow_steps: i
 
 
 def run_local_adaptive_record(
-    model, tokenizer, seed: int, H: int, W: int, policy: BudgetMaskPolicy, policy_version: int = 0
+    model, tokenizer, seed: int, H: int, W: int, policy: BudgetMaskPolicy, policy_version: int = 0,
+    intervention: str = "none",
 ) -> dict:
     """P14c: builds one sample record for the `local_adaptive` method --
     shared verbatim between this eval script's CLI and
     `scripts/rl/train_grpo_setflow_budget.py`'s periodic validation sweeps,
     so both consumers describe one episode identically (same keys, same
     diagnostics convention) rather than maintaining two independent record
-    schemas that could silently drift apart."""
-    action_fn = _make_adaptive_action_fn(policy)
+    schemas that could silently drift apart.
+
+    `intervention` (P14d, default "none" -- behavior-preserving for every
+    existing caller including the training script's validation sweeps): one
+    of `EMBEDDING_INTERVENTIONS`, applied via `_make_intervention_action_fn`
+    instead of the plain `_make_adaptive_action_fn`."""
+    if intervention == "none":
+        action_fn = _make_adaptive_action_fn(policy)
+    else:
+        action_fn = _make_intervention_action_fn(policy, intervention, seed)
     trace = run_local_adaptive_episode(
         model, H=H, W=W, action_fn=action_fn,
         num_flow_steps=model.num_flow_steps, time_schedule="uniform_physical",
@@ -260,6 +326,10 @@ def main() -> None:
     budget_group.add_argument("--budget-rounds", type=int, default=None, help="H; B=16*H")
     parser.add_argument("--method", required=True, choices=METHODS)
     parser.add_argument("--window", type=int, default=None, help="W, required for --method=local")
+    parser.add_argument(
+        "--embedding-intervention", default="none", choices=EMBEDDING_INTERVENTIONS,
+        help="P14d: evaluation-only intervention on the learned policy's input, --method=local_adaptive only",
+    )
     parser.add_argument("--base-seed", type=int, default=1234)
     parser.add_argument("--num-samples", type=int, default=150)
     parser.add_argument("--output-path", required=True)
@@ -279,6 +349,8 @@ def main() -> None:
         parser.error(f"--budget-rounds (H) is required for --method={args.method} (not --budget-nfe)")
     if args.method == "local_adaptive" and args.policy_checkpoint is None:
         parser.error("--policy-checkpoint is required for --method=local_adaptive")
+    if args.embedding_intervention != "none" and args.method != "local_adaptive":
+        parser.error("--embedding-intervention is only valid for --method=local_adaptive")
 
     loaded = load_frozen_setflow_generator(
         checkpoint_path=args.checkpoint_path, config_path=args.config_path,
@@ -329,7 +401,10 @@ def main() -> None:
         elif args.method == "local":
             record = _run_local(model, tokenizer, seed, H=args.budget_rounds, W=args.window)
         elif args.method == "local_adaptive":
-            record = run_local_adaptive_record(model, tokenizer, seed, H=args.budget_rounds, W=args.window, policy=policy)
+            record = run_local_adaptive_record(
+                model, tokenizer, seed, H=args.budget_rounds, W=args.window, policy=policy,
+                intervention=args.embedding_intervention,
+            )
         else:
             record = _run_budgeted(model, tokenizer, seed, budget_B, args.method, policy=policy)
         record["generator_checkpoint_sha256"] = loaded.checkpoint_sha256
@@ -352,6 +427,7 @@ def main() -> None:
         "num_flow_steps": model.num_flow_steps,
         "mean_nfe": sum(r["nfe"] for r in records) / len(records) if records else None,
         "policy_checkpoint": args.policy_checkpoint,
+        "embedding_intervention": args.embedding_intervention,
     }
     output = {"samples": samples, "records": records, "metadata": metadata}
     out_path = Path(args.output_path)
