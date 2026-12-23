@@ -8,6 +8,7 @@ and never writes into the H100 training's output directories (every path
 here is rooted at `cfg.output_dir`, a fresh `outputs/p14/<run_name>` tree).
 """
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -66,6 +67,29 @@ ADAPTIVE_SCALAR_FEATURE_NAMES = (
 # `_run_local_adaptive_training_loop`'s docstring for why.
 VALIDATION_SMALL_BASE_SEED = {32: 900_000, 64: 950_000}  # 32 fixed seeds per H, every eval_every steps
 VALIDATION_FULL_BASE_SEED = {32: 970_000, 64: 980_000}  # 150 fixed seeds per H, at 500/1000/1500
+# Legacy bands above top out at 980_000+149=980_149. P14d: any H not in the
+# legacy dicts (e.g. H=85, used only for frozen-generator eval sweeps, never
+# for training) gets a SHA256-derived base seed in a disjoint band starting
+# at 2_000_000, so it can never collide with an existing or future legacy
+# entry while staying fully deterministic (same H + kind -> same seed, every
+# run, every process).
+_P14D_VALIDATION_SEED_BAND_START = 2_000_000
+_P14D_VALIDATION_SEED_BAND_SIZE = 1_000_000
+
+
+def _resolve_validation_base_seed(H: int, legacy: dict) -> int:
+    """Returns `legacy[H]` unchanged for H in {32, 64} (the exact P14c seed
+    ranges must never shift). For any other H, deterministically derives a
+    disjoint base seed via SHA256 -- never a silent reuse of another H's
+    seeds, never random across runs."""
+    if H in legacy:
+        return legacy[H]
+    kind = "small" if legacy is VALIDATION_SMALL_BASE_SEED else "full"
+    digest = hashlib.sha256(f"p14d_validation_seed::{kind}::H={H}".encode()).hexdigest()
+    offset = int(digest[:8], 16) % _P14D_VALIDATION_SEED_BAND_SIZE
+    return _P14D_VALIDATION_SEED_BAND_START + offset
+
+
 MAX_CONSECUTIVE_SKIPS = 50
 
 
@@ -609,7 +633,7 @@ def _run_local_adaptive_training_loop(cfg, policy, optimizer, pool, model, token
     if seq_idx == 0:
         _save_adaptive_checkpoint(output_dir, "step0", policy, optimizer, target_sequence, seq_idx, attempt_counter, loaded, cfg)
         for H in train_rounds:
-            seeds = [VALIDATION_SMALL_BASE_SEED[H] + i for i in range(32)]
+            seeds = [_resolve_validation_base_seed(H, VALIDATION_SMALL_BASE_SEED) + i for i in range(32)]
             _run_validation_sweep(
                 model, tokenizer, policy, H, W, seeds, special_ids, policy_version=0, output_dir=output_dir,
                 tag="quick_step0", pool=pool, num_flow_steps=num_flow_steps,
@@ -714,7 +738,7 @@ def _run_local_adaptive_training_loop(cfg, policy, optimizer, pool, model, token
 
         if global_step % cfg.logging.eval_every == 0:
             for H_eval in train_rounds:
-                seeds = [VALIDATION_SMALL_BASE_SEED[H_eval] + i for i in range(32)]
+                seeds = [_resolve_validation_base_seed(H_eval, VALIDATION_SMALL_BASE_SEED) + i for i in range(32)]
                 _run_validation_sweep(
                     model, tokenizer, policy, H_eval, W, seeds, special_ids,
                     policy_version=policy_version, output_dir=output_dir, tag=f"quick_step{global_step}",
@@ -723,7 +747,7 @@ def _run_local_adaptive_training_loop(cfg, policy, optimizer, pool, model, token
 
         if global_step in (500, 1000, 1500) and global_step <= len(target_sequence):
             for H_eval in train_rounds:
-                seeds = [VALIDATION_FULL_BASE_SEED[H_eval] + i for i in range(150)]
+                seeds = [_resolve_validation_base_seed(H_eval, VALIDATION_FULL_BASE_SEED) + i for i in range(150)]
                 _run_validation_sweep(
                     model, tokenizer, policy, H_eval, W, seeds, special_ids,
                     policy_version=policy_version, output_dir=output_dir, tag=f"full_step{global_step}",

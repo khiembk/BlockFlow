@@ -15,6 +15,7 @@ Only the unconditional packed-LM1B case is supported: exactly `config.length`
 valid positions per row, position 0 fixed as BOS/context. Fails loudly
 (assert, not silent masking) on anything else.
 """
+import math
 from typing import Any, Optional
 
 import torch
@@ -374,6 +375,8 @@ class SetFlow(Denoiser):
         num_flow_steps: int,
         time_schedule: str = "flm_decoding_error",
         mix_alpha: Optional[float] = None,
+        confidence_probe_calls: Optional[set] = None,
+        confidence_probe_sink: Optional[list] = None,
     ) -> torch.FloatTensor:
         """Sec 6.3: resolves one candidate window conditioned on `clean_ids`
         (already-accepted tokens, in reveal order) via `num_flow_steps`
@@ -406,6 +409,18 @@ class SetFlow(Denoiser):
             network conditioning is, as always, the ORIGINAL (unmixed)
             `t_to_tau(t)` -- `mix_alpha` only ever changes where the physical
             grid points sit, never what the model is told once it's queried.
+
+        `confidence_probe_calls`/`confidence_probe_sink` (P14d section 5,
+        default `None` -- a no-op, byte-identical to every existing caller):
+        when `confidence_probe_calls` is given, at each 1-indexed solver
+        call `n+1` in that set, appends one dict of PER-CANDIDATE scalar
+        diagnostics (`top1_prob`, `normalized_entropy`, `margin`, `top1_id`,
+        `call_idx`) derived from the already-computed `q` to
+        `confidence_probe_sink`, with NO extra network calls and NO full
+        `(1, K, V)` tensor ever stored. Purely additive: does not touch `z`
+        or the returned `q`, so disabled vs. enabled produce identical
+        terminal output for the same RNG state (see
+        `tests/test_p14d_instrumentation.py`).
         """
         device = clean_ids.device
         num_clean = clean_ids.shape[-1]
@@ -449,6 +464,21 @@ class SetFlow(Denoiser):
             )
             logits = self.backbone.output_layer(h[:, num_clean:], cond[:, num_clean:])
             q = logits.float().softmax(-1)
+            call_idx = n + 1
+            if confidence_probe_calls is not None and call_idx in confidence_probe_calls:
+                top2 = torch.topk(q, k=2, dim=-1)
+                top1_prob = top2.values[..., 0]
+                margin = top2.values[..., 0] - top2.values[..., 1]
+                top1_id = top2.indices[..., 0]
+                entropy_nats = -(q * (q.clamp_min(1e-12)).log()).sum(dim=-1)
+                normalized_entropy = entropy_nats / math.log(vocab_size)
+                confidence_probe_sink.append({
+                    "call_idx": call_idx,
+                    "top1_prob": top1_prob.detach().cpu().squeeze(0),
+                    "normalized_entropy": normalized_entropy.detach().cpu().squeeze(0),
+                    "margin": margin.detach().cpu().squeeze(0),
+                    "top1_id": top1_id.detach().cpu().squeeze(0),
+                })
             if n == num_flow_steps - 1:
                 return q
             t0, t1 = t_grid[n], t_grid[n + 1]
