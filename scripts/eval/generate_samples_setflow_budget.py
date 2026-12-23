@@ -25,9 +25,9 @@ from scripts.eval.generate_samples_setflow import resolve_special_ids
 from scripts.eval.token_diversity import token_diversity_diagnostics
 from src.rl.budget_mask_policy import BudgetMaskPolicy, nonempty_bernoulli_logprob
 from src.rl.setflow_checkpoint import load_frozen_setflow_generator
-from src.rl.setflow_rollout import run_budget_episode, run_local_window_episode
+from src.rl.setflow_rollout import run_budget_episode, run_local_adaptive_episode, run_local_window_episode
 
-METHODS = ("native", "random", "confidence_topk", "left_to_right", "learned", "local")
+METHODS = ("native", "random", "confidence_topk", "left_to_right", "learned", "local", "local_adaptive")
 
 
 def _aggregate_forced_final_stats(forced_committed_sizes: list) -> dict:
@@ -185,6 +185,70 @@ def _run_local(model, tokenizer, seed: int, H: int, W: int) -> dict:
     }
 
 
+def _make_adaptive_action_fn(policy: BudgetMaskPolicy):
+    def action_fn(scalars, token_embeds, b, H, A, r, n, rng):
+        return policy.sample_adaptive_action(scalars, token_embeds, b, H, A, r, n, rng)
+
+    return action_fn
+
+
+def adaptive_trace_to_record(trace, seed: int, H: int, W: int, num_flow_steps: int) -> dict:
+    """P14c: converts a `LocalAdaptiveEpisodeTrace` (from either a direct
+    `run_local_adaptive_episode` call OR a `ParallelRolloutPool.run_group`
+    dispatch -- both return the exact same trace type) into the sample-
+    record schema used throughout this script's output. Factored out of
+    `run_local_adaptive_record` so `train_grpo_setflow_budget.py`'s periodic
+    validation sweeps can reuse it on POOLED traces without re-running the
+    rollout through a CPU-resident model (the main training process's
+    `model` is CPU-only metadata-only whenever `num_gpus>1` -- the actual
+    GPU-resident generators live inside the pool's worker processes)."""
+    subset_sizes = [len(r.committed_positions) for r in trace.rounds]
+    mandatory_sizes = [r.r for r in trace.rounds]
+    optional_sizes = [len(r.committed_positions) - r.r for r in trace.rounds]
+    forced_stats = _aggregate_forced_final_stats(
+        [(r.is_deterministic, len(r.committed_positions)) for r in trace.rounds]
+    )
+    budget_nfe = num_flow_steps * H
+    return {
+        "seed": seed, "raw_full_ids": trace.raw_full_ids, "decoded_text": trace.decoded_text,
+        "nfe": trace.actual_nfe, "num_rounds": trace.actual_rounds, "method": "local_adaptive",
+        "requested_budget_nfe": budget_nfe, "requested_H": trace.requested_H,
+        "effective_H": trace.effective_H, "window": W,
+        "budget_feasible": trace.actual_nfe <= budget_nfe,
+        "early_finish": trace.actual_rounds < trace.effective_H,
+        "num_deterministic_rounds": forced_stats["num_forced_rounds"],
+        "forced_final_rate": forced_stats["forced_rate"],
+        "forced_final_stats": forced_stats,
+        "mean_subset_size": sum(subset_sizes) / max(len(subset_sizes), 1),
+        "max_subset_size": max(subset_sizes) if subset_sizes else 0,
+        "mean_mandatory_size": sum(mandatory_sizes) / max(len(mandatory_sizes), 1),
+        "mean_optional_size": sum(optional_sizes) / max(len(optional_sizes), 1),
+        "action_size_per_round": subset_sizes,
+        "elapsed_sec": trace.elapsed_sec,
+    }
+
+
+def run_local_adaptive_record(
+    model, tokenizer, seed: int, H: int, W: int, policy: BudgetMaskPolicy, policy_version: int = 0
+) -> dict:
+    """P14c: builds one sample record for the `local_adaptive` method --
+    shared verbatim between this eval script's CLI and
+    `scripts/rl/train_grpo_setflow_budget.py`'s periodic validation sweeps,
+    so both consumers describe one episode identically (same keys, same
+    diagnostics convention) rather than maintaining two independent record
+    schemas that could silently drift apart."""
+    action_fn = _make_adaptive_action_fn(policy)
+    trace = run_local_adaptive_episode(
+        model, H=H, W=W, action_fn=action_fn,
+        num_flow_steps=model.num_flow_steps, time_schedule="uniform_physical",
+        device=next(model.parameters()).device.type,
+        generator_seed=seed, mask_seed=seed + 3_000_000,
+        decode_fn=lambda ids: tokenizer.decode(ids, skip_special_tokens=True),
+        policy_version=policy_version,
+    )
+    return adaptive_trace_to_record(trace, seed, H, W, model.num_flow_steps)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint-path", required=True)
@@ -206,12 +270,15 @@ def main() -> None:
         parser.error("--budget-nfe or --budget-rounds is required unless --method=native")
     if args.budget_nfe is not None and args.budget_rounds is not None:
         parser.error("--budget-nfe and --budget-rounds are mutually exclusive")
-    if args.method == "local" and args.window is None:
-        parser.error("--window is required for --method=local")
-    if args.method != "local" and args.window is not None:
-        parser.error("--window is only valid for --method=local")
-    if args.method == "local" and args.budget_rounds is None:
-        parser.error("--budget-rounds (H) is required for --method=local (not --budget-nfe)")
+    window_methods = ("local", "local_adaptive")
+    if args.method in window_methods and args.window is None:
+        parser.error(f"--window is required for --method={args.method}")
+    if args.method not in window_methods and args.window is not None:
+        parser.error(f"--window is only valid for --method in {window_methods}")
+    if args.method in window_methods and args.budget_rounds is None:
+        parser.error(f"--budget-rounds (H) is required for --method={args.method} (not --budget-nfe)")
+    if args.method == "local_adaptive" and args.policy_checkpoint is None:
+        parser.error("--policy-checkpoint is required for --method=local_adaptive")
 
     loaded = load_frozen_setflow_generator(
         checkpoint_path=args.checkpoint_path, config_path=args.config_path,
@@ -224,7 +291,7 @@ def main() -> None:
         budget_B = model.num_flow_steps * args.budget_rounds
 
     policy = None
-    if args.method == "learned":
+    if args.method in ("learned", "local_adaptive"):
         payload = torch.load(args.policy_checkpoint, map_location=args.device, weights_only=False)
         # P14a: validate generator identity before trusting this policy
         # checkpoint at all -- a policy trained against a DIFFERENT
@@ -248,6 +315,7 @@ def main() -> None:
             hidden_dim=policy_cfg.get("hidden_dim", 128),
             dropout=0.0,
             use_budget_prior=policy_cfg.get("use_budget_prior", True),
+            residual_blocks=int(policy_cfg.get("residual_blocks", 0)),
         )
         policy.load_state_dict(payload["policy_state_dict"])
         policy.eval()
@@ -260,6 +328,8 @@ def main() -> None:
             record = _run_native(model, tokenizer, seed, budget_B)
         elif args.method == "local":
             record = _run_local(model, tokenizer, seed, H=args.budget_rounds, W=args.window)
+        elif args.method == "local_adaptive":
+            record = run_local_adaptive_record(model, tokenizer, seed, H=args.budget_rounds, W=args.window, policy=policy)
         else:
             record = _run_budgeted(model, tokenizer, seed, budget_B, args.method, policy=policy)
         record["generator_checkpoint_sha256"] = loaded.checkpoint_sha256
