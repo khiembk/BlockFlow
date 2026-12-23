@@ -1,0 +1,67 @@
+# P14c: learned adaptive-commitment GRPO controller over a frozen P11 LM1B
+# SetFlow generator (ba130000, 146.97M params), W=32 candidate window, H
+# shuffled evenly between {32, 64} for 1500 successful optimizer updates
+# total (750 each). The generator is NEVER retrained here -- only `policy`
+# (the budget-conditioned adaptive-commitment controller) is optimized. See
+# scripts/rl/train_grpo_setflow_budget.py::_run_local_adaptive_training_loop.
+
+run_name: ???
+seed: 1234
+output_dir: ${cwd:}/outputs/p14c/${run_name}
+resume_from: null  # path to a previously-saved policy_step*.pt to resume policy/optimizer/RNG/schedule state from
+
+generator:
+  checkpoint_path: ???
+  config_path: null
+  expected_batch: 130000
+  num_flow_steps: 16
+  time_schedule: uniform_physical
+  token_decode: argmax
+  frozen: true
+  num_gpus: 2
+  num_workers: 4  # benchmarked vs 2 workers: ~1.65x throughput (H=32 9.03s->5.49s, H=64 17.87s->10.82s per group of 4), see docs/p14c_adaptive_grpo_2xa40.md
+
+budget:
+  constraint: at_most
+  train_rounds: [32, 64]
+  test_rounds_seen: [32, 64]
+
+policy:
+  rollout_mode: local_adaptive
+  window: 32
+  mask_distribution: feasible_bernoulli
+  hidden_dim: 218
+  residual_blocks: 2
+  num_layers: 1  # reserved, unused by the current MLP architecture
+  num_heads: 4   # reserved, unused by the current MLP architecture
+  dropout: 0.0
+  use_budget_prior: true
+
+reward:
+  mode: lm1b_quality_entropy_floor
+  scorer_model: gpt2
+  h_floor: 0.85
+  lambda_h: 8.0
+  lambda_rep4: 6.0
+  cost_penalty: 0.0  # asserted zero at startup -- no cost term is implemented anywhere in P14/P14c
+
+grpo:
+  num_updates: 1500  # SUCCESSFUL optimizer updates (750 per H), not attempts -- see _build_h_target_sequence
+  group_size: 4
+  groups_per_update: 1
+  epochs: 1
+  policy_lr: 1.0e-4
+  clip_eps: 0.2
+  max_grad_norm: 1.0
+  eps_a: 1.0e-4
+
+logging:
+  log_every: 10
+  save_every: 50
+  eval_every: 100
+
+hydra:
+  run:
+    dir: ${output_dir}
+  job:
+    chdir: true

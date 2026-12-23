@@ -25,6 +25,7 @@ from typing import Callable, List, Optional
 import torch
 
 from src.denoiser.setflow import SetFlow
+from src.rl.adaptive_window import assert_initial_state_feasible_adaptive, mandatory_prefix
 from src.rl.local_window import assert_initial_state_feasible, eligible_positions, sample_feasible_local_subset
 
 NUM_SCALAR_FEATURES = 12
@@ -484,4 +485,307 @@ def run_local_window_episode(
         decoded_text=decoded_text,
         total_rejections=total_rejections,
         total_fallback_rounds=total_fallback_rounds,
+    )
+
+
+# ---------------------------------------------------------------------------
+# P14c: learned adaptive-commitment rollout (spec section 2) -- "one learned
+# rollout shared by training and inference." A SEPARATE code path from
+# `run_budget_episode` and `run_local_window_episode` above; neither is
+# modified. Unlike P14a's local-window arm (uniform-random, fixed
+# cardinality k=ceil(A/b) per round), here a LEARNED policy chooses which
+# eligible positions to commit each round, with cardinality ranging freely
+# from the mandatory-prefix size up to the full eligible-window size
+# (`src.rl.adaptive_window.mandatory_prefix` -- see that module for why this
+# never needs a retry/rejection loop to stay feasible). `H` is an upper
+# bound on rounds, not a fixed schedule: an episode finishes as soon as `U`
+# is empty, which can happen in fewer than `H` rounds if the policy commits
+# more than the per-round minimum.
+# ---------------------------------------------------------------------------
+
+ADAPTIVE_CANVAS_LENGTH_DEFAULT = 127  # L-1 for this generator's length=128 canvas
+ADAPTIVE_H_NORM_DEFAULT = 64.0        # the largest H used anywhere in the P14c budget pairs
+ADAPTIVE_LOG_CONF_MIN = -15.0         # clamp bound for the "bounded log confidence" feature
+
+
+@dataclass
+class LocalAdaptiveRoundRecord:
+    round_idx: int
+    eligible_positions: List[int]  # ordered (ascending absolute position) eligible set E
+    r: int  # size of E's mandatory prefix this round
+    n: int  # len(E)
+    A_before: int  # |U| before this round (global unresolved count)
+    b_before: int
+    H: int
+    scalars: torch.Tensor  # (n, NUM_SCALAR_FEATURES) float32, cpu, detached
+    token_embeds: torch.Tensor  # (n, E) float32, cpu, detached (frozen generator embeddings)
+    endpoint_logp_all: torch.Tensor  # (n,) float32, cpu, detached -- log q[i, argmax_id]
+    argmax_ids: torch.Tensor  # (n,) long, cpu
+    mask: torch.Tensor  # (n,) bool -- which of E committed this round
+    committed_positions: List[int]  # sorted absolute positions committed this round
+    old_logprob: torch.Tensor  # scalar float32 -- 0.0 if is_deterministic
+    is_deterministic: bool  # True iff r >= n or n <= 1 -- no policy call was made this round
+    policy_version: int
+    nfe_delta: int
+
+
+@dataclass
+class LocalAdaptiveEpisodeTrace:
+    raw_full_ids: List[int]
+    reveal_order: List[int]
+    rounds: List[LocalAdaptiveRoundRecord]
+    requested_H: int
+    effective_H: int
+    W: int
+    actual_rounds: int
+    actual_nfe: int
+    generator_seed: Optional[int]
+    mask_seed: Optional[int]
+    policy_version: int
+    elapsed_sec: float
+    decoded_text: Optional[str] = None
+
+
+AdaptiveActionFn = Callable[
+    [torch.Tensor, torch.Tensor, int, int, int, int, int, Optional[torch.Generator]],
+    tuple,
+]
+
+
+def _extract_adaptive_observation(
+    q: torch.Tensor,
+    eligible_positions: List[int],
+    f: int,
+    A: int,
+    n: int,
+    b: int,
+    H: int,
+    r: int,
+    W: int,
+    length_norm: float = ADAPTIVE_CANVAS_LENGTH_DEFAULT,
+    h_norm: float = ADAPTIVE_H_NORM_DEFAULT,
+) -> tuple:
+    """P14c (spec section 4): 12 consistently-scaled scalar features, one
+    row per ELIGIBLE candidate (not the full active set -- unlike `_extract_
+    observation` above, which this does not modify). `q`: `(1, n, V)`
+    float32 softmax probs (may be on GPU).
+
+    Six features vary per candidate: top-1 probability, normalized
+    candidate entropy, top-two margin, bounded log confidence, absolute
+    position (`/length_norm`), and position relative to the window frontier
+    `f` (`/(W-1)`). Six are broadcast scalars shared by every candidate this
+    round: global-unresolved fraction `A/length_norm`, window-fill fraction
+    `n/W`, rounds-remaining fraction `b/h_norm`, budget fraction
+    `H/h_norm`, remaining-budget fraction `b/H`, and mandatory-window
+    fraction `r/n`. This is the exact 12-feature list from spec section 4.
+    """
+    probs = q.detach()[0]  # (n, V)
+    top2 = probs.topk(2, dim=-1)
+    top1_p = top2.values[:, 0]
+    top2_p = top2.values[:, 1]
+    argmax_ids = top2.indices[:, 0]
+    log_probs = torch.log(probs.clamp_min(1e-12))
+    vocab_size = probs.shape[-1]
+    entropy = -(probs * log_probs).sum(dim=-1)
+    norm_entropy = entropy / math.log(vocab_size)
+    margin = top1_p - top2_p
+    logp_argmax = torch.gather(log_probs, -1, argmax_ids.unsqueeze(-1)).squeeze(-1)
+    # Raw teacher log-probabilities are unbounded below (even a near-uniform
+    # distribution over this 30522-token vocabulary already sits near -10.3
+    # nats), so an unclamped feature would dominate the other roughly
+    # [-1, 1]-scaled inputs whenever a candidate happens to be unconfident.
+    # Clamp to a fixed floor, then rescale to [-1, 0].
+    bounded_log_conf = torch.clamp(logp_argmax, min=ADAPTIVE_LOG_CONF_MIN, max=0.0) / abs(ADAPTIVE_LOG_CONF_MIN)
+
+    device = probs.device
+    pos_t = torch.tensor(eligible_positions, dtype=torch.float32, device=device)
+    norm_abs_pos = pos_t / float(length_norm)
+    rel_pos = (pos_t - float(f)) / float(max(W - 1, 1))
+
+    bcast = lambda value: torch.full((n,), float(value), device=device)  # noqa: E731
+    A_frac = bcast(A / float(length_norm))
+    n_frac = bcast(n / float(W))
+    b_frac = bcast(b / float(h_norm))
+    H_frac = bcast(H / float(h_norm))
+    b_over_H = bcast(b / float(max(H, 1)))
+    r_over_n = bcast(r / float(max(n, 1)))
+
+    scalars = torch.stack(
+        [
+            top1_p, norm_entropy, margin, bounded_log_conf, norm_abs_pos, rel_pos,
+            A_frac, n_frac, b_frac, H_frac, b_over_H, r_over_n,
+        ],
+        dim=-1,
+    )
+    assert scalars.shape[-1] == NUM_SCALAR_FEATURES
+    return scalars.detach().cpu().float(), logp_argmax.detach().cpu().float(), argmax_ids.detach().cpu().long()
+
+
+def run_local_adaptive_episode(
+    model: SetFlow,
+    H: int,
+    W: int,
+    action_fn: AdaptiveActionFn,
+    num_flow_steps: int = 16,
+    time_schedule: str = "uniform_physical",
+    device: str = "cuda",
+    generator_seed: Optional[int] = None,
+    mask_seed: Optional[int] = None,
+    decode_fn: Optional[Callable[[List[int]], str]] = None,
+    policy_version: int = 0,
+    length_norm: Optional[float] = None,
+    h_norm: Optional[float] = None,
+) -> LocalAdaptiveEpisodeTrace:
+    """Runs one complete learned-adaptive-commitment episode from BOS.
+
+    `action_fn(scalars, token_embeds, b, H, A, r, n, mask_rng) -> (mask,
+    logprob)` is called once per round where `r < n` and `n > 1`
+    (`is_deterministic=False`); fully-mandatory rounds (`r >= n` or
+    `n <= 1`) bypass it entirely (full commit of the eligible window,
+    logprob=0.0, excluded from GRPO by construction).
+
+    `H` is an UPPER BOUND on rounds, not a fixed schedule: the loop ends as
+    soon as `U` is empty, which may happen in fewer than `H` rounds -- this
+    is the early-completion behavior the experiment is designed to measure,
+    not an error condition. `length_norm`/`h_norm` default to this
+    generator's own `length - 1` and `ADAPTIVE_H_NORM_DEFAULT` respectively;
+    override only for smaller-canvas CPU tests.
+
+    RNG: `generator_seed` seeds the GLOBAL torch RNG once before the loop
+    (same convention as `run_budget_episode`/`run_local_window_episode`).
+    `mask_seed` seeds an explicit, independent `torch.Generator` passed to
+    every `action_fn` call, so mask sampling never touches the generator-
+    noise stream.
+    """
+    t_start = time.time()
+    length = model.length
+
+    requested_H = H
+    effective_H = min(H, length - 1)
+    if effective_H < 1:
+        raise ValueError(f"Effective H={effective_H} < 1: infeasible.")
+    assert_initial_state_feasible_adaptive(length, effective_H, W)
+
+    length_norm = float(length_norm) if length_norm is not None else float(length - 1)
+    h_norm = float(h_norm) if h_norm is not None else ADAPTIVE_H_NORM_DEFAULT
+
+    device_t = torch.device(device)
+    if generator_seed is not None:
+        torch.manual_seed(generator_seed)
+    mask_rng = None
+    if mask_seed is not None:
+        mask_rng = torch.Generator(device="cpu")
+        mask_rng.manual_seed(mask_seed)
+
+    canvas = torch.empty(length, dtype=torch.long, device=device_t)
+    known = torch.zeros(length, dtype=torch.bool, device=device_t)
+    canvas[0] = model.bos_token_id
+    known[0] = True
+    reveal_order: List[int] = [0]
+    U = set(range(1, length))
+
+    rounds: List[LocalAdaptiveRoundRecord] = []
+    b = effective_H
+    round_idx = 0
+
+    with count_generator_calls(model) as counter, torch.no_grad():
+        while U:
+            A_before = len(U)
+            E, r = mandatory_prefix(U, W, b)
+            n = len(E)
+            f = E[0]
+
+            clean_ids = canvas[reveal_order].unsqueeze(0)
+            clean_positions_t = torch.tensor(reveal_order, device=device_t, dtype=torch.long).unsqueeze(0)
+            eligible_t = torch.tensor(E, device=device_t, dtype=torch.long).unsqueeze(0)
+
+            nfe_before = counter.count
+            q = model._solve_candidates(
+                clean_ids, clean_positions_t, eligible_t, num_flow_steps, time_schedule=time_schedule,
+            )
+            nfe_delta = counter.count - nfe_before
+            assert nfe_delta == num_flow_steps, (
+                f"expected exactly {num_flow_steps} generator calls for this "
+                f"solve, measured {nfe_delta}"
+            )
+            assert q.shape[1] == n, f"solver received {q.shape[1]} candidates, expected eligible-window size {n}"
+            assert n <= W, f"eligible window size {n} exceeds W={W}"
+
+            scalars, endpoint_logp_all, argmax_ids = _extract_adaptive_observation(
+                q, E, f, A_before, n, b, effective_H, r, W, length_norm=length_norm, h_norm=h_norm,
+            )
+            token_embeds = model.backbone.vocab_embed(argmax_ids.to(device_t)).detach().float().cpu()
+
+            is_deterministic = (n <= 1) or (r >= n)
+            if is_deterministic:
+                mask = torch.ones(n, dtype=torch.bool)
+                old_logprob = torch.tensor(0.0)
+            else:
+                mask, old_logprob = action_fn(scalars, token_embeds, b, effective_H, A_before, r, n, mask_rng)
+                mask = mask.to(dtype=torch.bool)
+                if r > 0 and not bool(mask[:r].all()):
+                    raise RuntimeError(
+                        f"action_fn returned a mask violating the mandatory prefix "
+                        f"(round {round_idx}, r={r}): mask[:r]={mask[:r].tolist()}"
+                    )
+                if not bool(mask.any()):
+                    raise RuntimeError(
+                        "action_fn produced an empty mask for a non-deterministic "
+                        "round; the mandatory-prefix-forced distribution must "
+                        "never assign nonzero probability to the empty mask."
+                    )
+
+            mask = mask.to(dtype=torch.bool)
+            committed_idx = sorted(E[i] for i in range(n) if bool(mask[i]))
+            committed_idx_t = torch.tensor(committed_idx, device=device_t, dtype=torch.long)
+            assert not bool(known[committed_idx_t].any()), "recommit detected"
+            local_index = {pos: i for i, pos in enumerate(E)}
+            committed_local_idx = [local_index[p] for p in committed_idx]
+            canvas[committed_idx_t] = argmax_ids[committed_local_idx].to(device_t)
+            known[committed_idx_t] = True
+            reveal_order.extend(committed_idx)
+            U -= set(committed_idx)
+
+            rounds.append(
+                LocalAdaptiveRoundRecord(
+                    round_idx=round_idx, eligible_positions=E, r=r, n=n,
+                    A_before=A_before, b_before=b, H=effective_H,
+                    scalars=scalars, token_embeds=token_embeds,
+                    endpoint_logp_all=endpoint_logp_all, argmax_ids=argmax_ids,
+                    mask=mask.cpu(), committed_positions=committed_idx,
+                    old_logprob=old_logprob.detach().cpu(), is_deterministic=is_deterministic,
+                    policy_version=policy_version, nfe_delta=nfe_delta,
+                )
+            )
+            round_idx += 1
+            b = max(b - 1, 0)
+
+        total_nfe = counter.count
+
+    assert bool(known.all()), "generation finished with unresolved positions"
+    assert len(reveal_order) == len(set(reveal_order)) == length, (
+        "reveal order must cover every position exactly once"
+    )
+    assert total_nfe == num_flow_steps * len(rounds), "actual NFE must equal 16 * number of solves"
+    assert total_nfe <= num_flow_steps * effective_H, (
+        f"actual NFE {total_nfe} exceeds the H-derived cap {num_flow_steps * effective_H}"
+    )
+
+    raw_full_ids = canvas.detach().cpu().tolist()
+    decoded_text = decode_fn(raw_full_ids[1:]) if decode_fn is not None else None
+
+    return LocalAdaptiveEpisodeTrace(
+        raw_full_ids=raw_full_ids,
+        reveal_order=list(reveal_order),
+        rounds=rounds,
+        requested_H=requested_H,
+        effective_H=effective_H,
+        W=W,
+        actual_rounds=len(rounds),
+        actual_nfe=total_nfe,
+        generator_seed=generator_seed,
+        mask_seed=mask_seed,
+        policy_version=policy_version,
+        elapsed_sec=time.time() - t_start,
+        decoded_text=decoded_text,
     )
