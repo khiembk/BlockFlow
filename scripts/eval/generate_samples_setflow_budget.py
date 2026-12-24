@@ -287,7 +287,7 @@ def adaptive_trace_to_record(trace, seed: int, H: int, W: int, num_flow_steps: i
 
 def run_local_adaptive_record(
     model, tokenizer, seed: int, H: int, W: int, policy: BudgetMaskPolicy, policy_version: int = 0,
-    intervention: str = "none",
+    intervention: str = "none", use_extended_scalars: bool = False, embedding_enabled: bool = True,
 ) -> dict:
     """P14c: builds one sample record for the `local_adaptive` method --
     shared verbatim between this eval script's CLI and
@@ -299,7 +299,14 @@ def run_local_adaptive_record(
     `intervention` (P14d, default "none" -- behavior-preserving for every
     existing caller including the training script's validation sweeps): one
     of `EMBEDDING_INTERVENTIONS`, applied via `_make_intervention_action_fn`
-    instead of the plain `_make_adaptive_action_fn`."""
+    instead of the plain `_make_adaptive_action_fn`.
+
+    `use_extended_scalars`/`embedding_enabled` (P14f, defaults `False`/`True`
+    -- legacy behavior unchanged): forwarded to `run_local_adaptive_episode`;
+    for a P14f-trained checkpoint, callers should read these from the
+    checkpoint's own saved `feature_schema`/`embedding_enabled` fields
+    rather than guessing, to guarantee eval always replays the SAME
+    observation convention the policy was trained under."""
     if intervention == "none":
         action_fn = _make_adaptive_action_fn(policy)
     else:
@@ -310,6 +317,7 @@ def run_local_adaptive_record(
         device=next(model.parameters()).device.type,
         generator_seed=seed, mask_seed=seed + 3_000_000,
         decode_fn=lambda ids: tokenizer.decode(ids, skip_special_tokens=True),
+        use_extended_scalars=use_extended_scalars, embedding_enabled=embedding_enabled,
         policy_version=policy_version,
     )
     return adaptive_trace_to_record(trace, seed, H, W, model.num_flow_steps)
@@ -380,10 +388,20 @@ def main() -> None:
             )
         token_embed_dim = model.backbone.vocab_embed.embedding.shape[-1]
         policy_cfg = payload.get("resolved_config", {}).get("policy", {})
+        # P14f: `num_scalar_features` MUST come from the checkpoint's own
+        # `feature_schema` (defaulting to the legacy 12 only when that key
+        # is absent, e.g. a pre-P14f checkpoint) -- this was previously
+        # missing entirely here, silently relying on BudgetMaskPolicy's
+        # own default of 12. That happened to be harmless for every
+        # pre-P14f (12-feature) checkpoint, but would make `load_state_dict`
+        # fail loudly (shape mismatch) on any 15-feature P14f checkpoint.
+        feature_schema = payload.get("feature_schema", {})
+        num_scalar_features = feature_schema.get("num_scalar_features", 12)
         # Policy stays on CPU -- rollout observations are CPU tensors by
         # design (see `train_grpo_setflow_budget.py`'s identical choice).
         policy = BudgetMaskPolicy(
             token_embed_dim=token_embed_dim,
+            num_scalar_features=num_scalar_features,
             hidden_dim=policy_cfg.get("hidden_dim", 128),
             dropout=0.0,
             use_budget_prior=policy_cfg.get("use_budget_prior", True),
@@ -391,6 +409,12 @@ def main() -> None:
         )
         policy.load_state_dict(payload["policy_state_dict"])
         policy.eval()
+        # P14f: a trained checkpoint's own embedding_enabled/use_extended_scalars
+        # flags are the source of truth for eval replay -- never re-derived
+        # from CLI args, so eval always matches what the policy was trained
+        # under exactly.
+        checkpoint_use_extended_scalars = num_scalar_features > 12
+        checkpoint_embedding_enabled = bool(feature_schema.get("embedding_enabled", True))
 
     special_ids = resolve_special_ids(tokenizer)
     records = []
@@ -404,6 +428,8 @@ def main() -> None:
             record = run_local_adaptive_record(
                 model, tokenizer, seed, H=args.budget_rounds, W=args.window, policy=policy,
                 intervention=args.embedding_intervention,
+                use_extended_scalars=checkpoint_use_extended_scalars,
+                embedding_enabled=checkpoint_embedding_enabled,
             )
         else:
             record = _run_budgeted(model, tokenizer, seed, budget_B, args.method, policy=policy)

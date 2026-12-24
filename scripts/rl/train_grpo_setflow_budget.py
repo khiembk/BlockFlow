@@ -46,7 +46,9 @@ from src.rl.setflow_checkpoint import load_frozen_setflow_generator
 from src.rl.setflow_rollout import (
     ADAPTIVE_CANVAS_LENGTH_DEFAULT,
     ADAPTIVE_H_NORM_DEFAULT,
+    EARLY_CONFIDENCE_CALLS,
     NUM_SCALAR_FEATURES,
+    NUM_SCALAR_FEATURES_EXTENDED,
     run_budget_episode,
     run_local_adaptive_episode,
 )
@@ -61,6 +63,11 @@ ADAPTIVE_SCALAR_FEATURE_NAMES = (
     "absolute_position_norm", "position_relative_to_frontier_norm",
     "global_unresolved_fraction", "window_fill_fraction", "rounds_remaining_fraction",
     "budget_fraction", "remaining_budget_fraction", "mandatory_window_fraction",
+)
+# P14f: the legacy 12 plus 3 early (intermediate-solver-call) top-1
+# confidence features -- see `src.rl.setflow_rollout.EARLY_CONFIDENCE_CALLS`.
+ADAPTIVE_SCALAR_FEATURE_NAMES_EXTENDED = ADAPTIVE_SCALAR_FEATURE_NAMES + tuple(
+    f"early_confidence_call{c}" for c in EARLY_CONFIDENCE_CALLS
 )
 # Validation seeds are deliberately drawn from fixed, disjoint offset bands,
 # entirely independent of `derive_group_seeds`'s training-seed stream -- see
@@ -239,8 +246,14 @@ def main(cfg: DictConfig) -> None:
     # tiny MLP for which CPU compute is not a bottleneck relative to the
     # frozen 147M-param GPU generator doing the actual NFE-heavy work.
     token_embed_dim = model.backbone.vocab_embed.embedding.shape[-1]
+    # P14f: opt-in 15-scalar observation (12 legacy + 3 early-confidence
+    # features) -- defaults to the legacy 12 for every P14/P14a/P14c config
+    # that never sets `policy.use_extended_scalars`.
+    use_extended_scalars = bool(cfg.policy.get("use_extended_scalars", False))
+    embedding_enabled = bool(cfg.policy.get("embedding_enabled", True))
     policy_kwargs = dict(
         token_embed_dim=token_embed_dim,
+        num_scalar_features=NUM_SCALAR_FEATURES_EXTENDED if use_extended_scalars else NUM_SCALAR_FEATURES,
         hidden_dim=cfg.policy.hidden_dim,
         num_layers=cfg.policy.num_layers,
         num_heads=cfg.policy.num_heads,
@@ -267,6 +280,8 @@ def main(cfg: DictConfig) -> None:
             policy_kwargs=policy_kwargs,
             rollout_mode=rollout_mode,
             window=cfg.policy.get("window") if rollout_mode == "local_adaptive" else None,
+            use_extended_scalars=use_extended_scalars,
+            embedding_enabled=embedding_enabled,
         )
 
     scorer_holder: dict = {}
@@ -404,6 +419,12 @@ def _dump_diagnostics(output_dir: str, tag: str, payload: dict) -> str:
 
 
 def _save_adaptive_checkpoint(output_dir, tag, policy, optimizer, target_sequence, seq_idx, attempt_counter, loaded, cfg):
+    # P14f: `use_extended_scalars`/`embedding_enabled` are read from `cfg`
+    # itself (the single source of truth for the whole run), defaulting to
+    # the P14c legacy values (False/True) when absent so resuming or
+    # re-saving an old P14c config is completely unaffected.
+    use_extended_scalars = bool(cfg.policy.get("use_extended_scalars", False))
+    embedding_enabled = bool(cfg.policy.get("embedding_enabled", True))
     ckpt_path = os.path.join(output_dir, f"policy_{tag}.pt")
     tmp_path = ckpt_path + ".tmp"
     torch.save(
@@ -421,10 +442,11 @@ def _save_adaptive_checkpoint(output_dir, tag, policy, optimizer, target_sequenc
             "generator_batch": loaded.batch,
             "generator_run_name": loaded.run_name,
             "feature_schema": {
-                "num_scalar_features": NUM_SCALAR_FEATURES,
-                "feature_names": ADAPTIVE_SCALAR_FEATURE_NAMES,
+                "num_scalar_features": NUM_SCALAR_FEATURES_EXTENDED if use_extended_scalars else NUM_SCALAR_FEATURES,
+                "feature_names": ADAPTIVE_SCALAR_FEATURE_NAMES_EXTENDED if use_extended_scalars else ADAPTIVE_SCALAR_FEATURE_NAMES,
                 "length_norm": ADAPTIVE_CANVAS_LENGTH_DEFAULT,
                 "h_norm": ADAPTIVE_H_NORM_DEFAULT,
+                "embedding_enabled": embedding_enabled,
             },
             "resolved_config": OmegaConf.to_container(cfg, resolve=True),
         },
@@ -498,7 +520,7 @@ def _flush_h_log(H: int, buf: list) -> None:
     log.info("H=%d (mean over last %d successful updates): %s", H, len(buf), json.dumps(agg))
 
 
-def _run_validation_sweep(model, tokenizer, policy, H, W, seeds, special_ids, policy_version, output_dir, tag, pool=None, num_flow_steps=16):
+def _run_validation_sweep(model, tokenizer, policy, H, W, seeds, special_ids, policy_version, output_dir, tag, pool=None, num_flow_steps=16, use_extended_scalars=False, embedding_enabled=True):
     """Runs one episode per seed in `seeds` under the CURRENT policy
     weights, in eval() mode, with the global torch/python RNG state saved
     and restored around the sweep so validation never perturbs (or is
@@ -538,7 +560,10 @@ def _run_validation_sweep(model, tokenizer, policy, H, W, seeds, special_ids, po
                     records.append(record)
         else:
             for seed in seeds:
-                record = run_local_adaptive_record(model, tokenizer, seed, H=H, W=W, policy=policy, policy_version=policy_version)
+                record = run_local_adaptive_record(
+                    model, tokenizer, seed, H=H, W=W, policy=policy, policy_version=policy_version,
+                    use_extended_scalars=use_extended_scalars, embedding_enabled=embedding_enabled,
+                )
                 record["diagnostics"] = token_diversity_diagnostics(
                     raw_full_ids=record["raw_full_ids"], seed_len=1, special_ids=special_ids,
                 )
@@ -597,6 +622,15 @@ def _run_local_adaptive_training_loop(cfg, policy, optimizer, pool, model, token
             f"{len(train_rounds)} H values in budget.train_rounds={train_rounds}."
         )
     W = int(cfg.policy.window)
+    use_extended_scalars = bool(cfg.policy.get("use_extended_scalars", False))
+    embedding_enabled = bool(cfg.policy.get("embedding_enabled", True))
+    # P14f: an optional unified eval schedule (checkpoint + N=150 sweep at
+    # EVERY listed step, e.g. [0,25,50,75,100,200,...,1000]), replacing the
+    # P14c legacy quick(N=32)-every-eval_every + full(N=150)-at-(500,1000,1500)
+    # split. Absent (the P14c default): behavior is completely unchanged.
+    eval_steps = cfg.logging.get("eval_steps", None)
+    eval_steps = sorted(set(int(s) for s in eval_steps)) if eval_steps else None
+    eval_steps_n_samples = int(cfg.logging.get("eval_steps_n_samples", 150))
 
     special_ids = resolve_special_ids(tokenizer)
 
@@ -632,12 +666,22 @@ def _run_local_adaptive_training_loop(cfg, policy, optimizer, pool, model, token
     num_flow_steps = loaded.model.num_flow_steps
     if seq_idx == 0:
         _save_adaptive_checkpoint(output_dir, "step0", policy, optimizer, target_sequence, seq_idx, attempt_counter, loaded, cfg)
-        for H in train_rounds:
-            seeds = [_resolve_validation_base_seed(H, VALIDATION_SMALL_BASE_SEED) + i for i in range(32)]
-            _run_validation_sweep(
-                model, tokenizer, policy, H, W, seeds, special_ids, policy_version=0, output_dir=output_dir,
-                tag="quick_step0", pool=pool, num_flow_steps=num_flow_steps,
-            )
+        if eval_steps is not None and 0 in eval_steps:
+            for H in train_rounds:
+                seeds = [_resolve_validation_base_seed(H, VALIDATION_FULL_BASE_SEED) + i for i in range(eval_steps_n_samples)]
+                _run_validation_sweep(
+                    model, tokenizer, policy, H, W, seeds, special_ids, policy_version=0, output_dir=output_dir,
+                    tag="step0", pool=pool, num_flow_steps=num_flow_steps,
+                    use_extended_scalars=use_extended_scalars, embedding_enabled=embedding_enabled,
+                )
+        elif eval_steps is None:
+            for H in train_rounds:
+                seeds = [_resolve_validation_base_seed(H, VALIDATION_SMALL_BASE_SEED) + i for i in range(32)]
+                _run_validation_sweep(
+                    model, tokenizer, policy, H, W, seeds, special_ids, policy_version=0, output_dir=output_dir,
+                    tag="quick_step0", pool=pool, num_flow_steps=num_flow_steps,
+                    use_extended_scalars=use_extended_scalars, embedding_enabled=embedding_enabled,
+                )
 
     recent_metrics = {H: [] for H in train_rounds}
     consecutive_skips = 0
@@ -670,6 +714,7 @@ def _run_local_adaptive_training_loop(cfg, policy, optimizer, pool, model, token
                             device=device, generator_seed=gen_seed, mask_seed=mask_seed,
                             decode_fn=lambda ids: tokenizer.decode(ids, skip_special_tokens=True),
                             policy_version=policy_version,
+                            use_extended_scalars=use_extended_scalars, embedding_enabled=embedding_enabled,
                         )
                         episodes.append(episode)
 
@@ -733,26 +778,44 @@ def _run_local_adaptive_training_loop(cfg, policy, optimizer, pool, model, token
             # collapse flag here is reported, not auto-aborted on.
             log.info("Step-100 diagnostic checkpoint reached (H=%d this update): %s", H, diag)
 
-        if global_step % cfg.logging.save_every == 0 or global_step == len(target_sequence):
-            _save_adaptive_checkpoint(output_dir, f"step{global_step}", policy, optimizer, target_sequence, seq_idx, attempt_counter, loaded, cfg)
+        if eval_steps is not None:
+            # P14f unified schedule: checkpoint + one N=`eval_steps_n_samples`
+            # sweep at EVERY listed step, nothing else (no separate
+            # quick/full split, no independent save_every cadence).
+            if global_step in eval_steps or global_step == len(target_sequence):
+                _save_adaptive_checkpoint(output_dir, f"step{global_step}", policy, optimizer, target_sequence, seq_idx, attempt_counter, loaded, cfg)
+            if global_step in eval_steps:
+                for H_eval in train_rounds:
+                    seeds = [_resolve_validation_base_seed(H_eval, VALIDATION_FULL_BASE_SEED) + i for i in range(eval_steps_n_samples)]
+                    _run_validation_sweep(
+                        model, tokenizer, policy, H_eval, W, seeds, special_ids,
+                        policy_version=policy_version, output_dir=output_dir, tag=f"step{global_step}",
+                        pool=pool, num_flow_steps=num_flow_steps,
+                        use_extended_scalars=use_extended_scalars, embedding_enabled=embedding_enabled,
+                    )
+        else:
+            if global_step % cfg.logging.save_every == 0 or global_step == len(target_sequence):
+                _save_adaptive_checkpoint(output_dir, f"step{global_step}", policy, optimizer, target_sequence, seq_idx, attempt_counter, loaded, cfg)
 
-        if global_step % cfg.logging.eval_every == 0:
-            for H_eval in train_rounds:
-                seeds = [_resolve_validation_base_seed(H_eval, VALIDATION_SMALL_BASE_SEED) + i for i in range(32)]
-                _run_validation_sweep(
-                    model, tokenizer, policy, H_eval, W, seeds, special_ids,
-                    policy_version=policy_version, output_dir=output_dir, tag=f"quick_step{global_step}",
-                    pool=pool, num_flow_steps=num_flow_steps,
-                )
+            if global_step % cfg.logging.eval_every == 0:
+                for H_eval in train_rounds:
+                    seeds = [_resolve_validation_base_seed(H_eval, VALIDATION_SMALL_BASE_SEED) + i for i in range(32)]
+                    _run_validation_sweep(
+                        model, tokenizer, policy, H_eval, W, seeds, special_ids,
+                        policy_version=policy_version, output_dir=output_dir, tag=f"quick_step{global_step}",
+                        pool=pool, num_flow_steps=num_flow_steps,
+                        use_extended_scalars=use_extended_scalars, embedding_enabled=embedding_enabled,
+                    )
 
-        if global_step in (500, 1000, 1500) and global_step <= len(target_sequence):
-            for H_eval in train_rounds:
-                seeds = [_resolve_validation_base_seed(H_eval, VALIDATION_FULL_BASE_SEED) + i for i in range(150)]
-                _run_validation_sweep(
-                    model, tokenizer, policy, H_eval, W, seeds, special_ids,
-                    policy_version=policy_version, output_dir=output_dir, tag=f"full_step{global_step}",
-                    pool=pool, num_flow_steps=num_flow_steps,
-                )
+            if global_step in (500, 1000, 1500) and global_step <= len(target_sequence):
+                for H_eval in train_rounds:
+                    seeds = [_resolve_validation_base_seed(H_eval, VALIDATION_FULL_BASE_SEED) + i for i in range(150)]
+                    _run_validation_sweep(
+                        model, tokenizer, policy, H_eval, W, seeds, special_ids,
+                        policy_version=policy_version, output_dir=output_dir, tag=f"full_step{global_step}",
+                        pool=pool, num_flow_steps=num_flow_steps,
+                        use_extended_scalars=use_extended_scalars, embedding_enabled=embedding_enabled,
+                    )
 
     for H in train_rounds:
         _flush_h_log(H, recent_metrics[H])

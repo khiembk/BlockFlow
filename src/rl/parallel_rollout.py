@@ -39,7 +39,7 @@ ROLLOUT_MODES = ("budget", "local_adaptive")
 def _worker_loop(
     gpu_index, checkpoint_path, config_path, expected_batch,
     num_flow_steps, time_schedule, policy_kwargs, task_queue, result_queue,
-    rollout_mode="budget", window=None,
+    rollout_mode="budget", window=None, use_extended_scalars=False, embedding_enabled=True,
 ):
     torch.cuda.set_device(gpu_index)
     device = f"cuda:{gpu_index}"
@@ -73,6 +73,7 @@ def _worker_loop(
                     device=device, generator_seed=gen_seed, mask_seed=mask_seed,
                     decode_fn=lambda ids: tokenizer.decode(ids, skip_special_tokens=True),
                     policy_version=policy_version,
+                    use_extended_scalars=use_extended_scalars, embedding_enabled=embedding_enabled,
                 )
             else:
                 def action_fn(scalars, token_embeds, b, h_eff, rng, _policy=policy):
@@ -93,7 +94,7 @@ class ParallelRolloutPool:
     def __init__(
         self, num_gpus, checkpoint_path, config_path, expected_batch,
         num_flow_steps, time_schedule, policy_kwargs, num_workers=None,
-        rollout_mode="budget", window=None,
+        rollout_mode="budget", window=None, use_extended_scalars=False, embedding_enabled=True,
     ):
         """`num_workers` (default `num_gpus`) can exceed `num_gpus`: workers
         are assigned round-robin to GPUs (`worker_idx % num_gpus`), so
@@ -111,6 +112,12 @@ class ParallelRolloutPool:
         `"local_adaptive"` (P14c) -- fixed for the lifetime of one pool
         instance, since all workers in a pool serve the same experiment.
         `window` (W) is required iff `rollout_mode == "local_adaptive"`.
+
+        `use_extended_scalars`/`embedding_enabled` (P14f, defaults `False`/
+        `True` -- legacy behavior unchanged): forwarded verbatim to every
+        worker's `run_local_adaptive_episode` call, fixed for the pool's
+        lifetime like `rollout_mode`/`window` (one pool always serves one
+        training run with one fixed feature schema and embedding setting).
         """
         if rollout_mode not in ROLLOUT_MODES:
             raise ValueError(f"rollout_mode={rollout_mode!r} must be one of {ROLLOUT_MODES}")
@@ -136,6 +143,7 @@ class ParallelRolloutPool:
                     gpu_index, checkpoint_path, config_path, expected_batch,
                     num_flow_steps, time_schedule, policy_kwargs,
                     self.task_queue, self.result_queue, rollout_mode, window,
+                    use_extended_scalars, embedding_enabled,
                 ),
                 daemon=True,
             )

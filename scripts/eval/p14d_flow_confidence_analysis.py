@@ -87,20 +87,37 @@ def auroc_and_ap(scores, labels):
     rank_sum_pos = sum(ranks[i] for i in range(n) if labels[i])
     auroc = (rank_sum_pos - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg)
 
+    # P14f fix: average precision must process every score TIED at a given
+    # threshold together, not one sample at a time. The prior
+    # one-at-a-time version updated precision/recall after each tied item
+    # individually, making the result depend on the arbitrary order ties
+    # happened to be sorted in (Python's stable sort preserves input order
+    # within a tie) -- e.g. scores=[0.9,0.9,0.1], labels=[1,0,1] gave 5/6
+    # processing the positive-tied item first, but should be 7/12 either
+    # way. Batching ties into one threshold step (add all positives and
+    # negatives tied at that score before computing precision/recall once)
+    # makes AP deterministic and order-independent, matching the standard
+    # step-function definition (equivalent to scikit-learn's
+    # average_precision_score on tied scores).
     order_desc = sorted(range(n), key=lambda i: -scores[i])
     tp = 0
     fp = 0
     ap = 0.0
     prev_recall = 0.0
-    for idx in order_desc:
-        if labels[idx]:
-            tp += 1
-        else:
-            fp += 1
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and scores[order_desc[j + 1]] == scores[order_desc[i]]:
+            j += 1
+        block_pos = sum(1 for k in range(i, j + 1) if labels[order_desc[k]])
+        block_neg = (j - i + 1) - block_pos
+        tp += block_pos
+        fp += block_neg
         precision = tp / (tp + fp)
         recall = tp / n_pos
         ap += (recall - prev_recall) * precision
         prev_recall = recall
+        i = j + 1
     return auroc, ap
 
 
