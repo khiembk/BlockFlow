@@ -1,0 +1,76 @@
+# P14f: learned adaptive-commitment GRPO controller over a frozen P11 LM1B
+# SetFlow generator (ba130000, 146.97M params), W=16 candidate window,
+# H=85 round cap (uncapped-relative extrapolation target), 1000 successful
+# optimizer updates, SINGLE A40 GPU (no pooling across GPUs -- the emb_on
+# and emb_off arms each run as one independent single-GPU job). The policy
+# receives 15 scalars (12 legacy + 3 early-confidence features at solver
+# calls 4/8/12) and the REAL frozen generator candidate embedding
+# (embedding_enabled: true). Everything else (reward, GRPO hyperparameters,
+# architecture) is unchanged from P14c. See
+# scripts/rl/train_grpo_setflow_budget.py::_run_local_adaptive_training_loop
+# and docs/p14f_embedding_ablation.md.
+
+run_name: emb_on
+seed: 1234
+output_dir: ${cwd:}/outputs/p14f/${run_name}
+resume_from: null
+
+generator:
+  checkpoint_path: /home.na1/ad.wsu.edu/khiem.tran/pvt/checkpoints/BlockFlow/setflow_p11_lm1b_packed_150m_ep9-ba130000-rank0.pt
+  config_path: null
+  expected_batch: 130000
+  num_flow_steps: 16
+  time_schedule: uniform_physical
+  token_decode: argmax
+  frozen: true
+  num_gpus: 1
+  num_workers: 2
+
+budget:
+  constraint: at_most
+  train_rounds: [85]
+  test_rounds_seen: [85]
+
+policy:
+  rollout_mode: local_adaptive
+  window: 16
+  mask_distribution: feasible_bernoulli
+  hidden_dim: 218
+  residual_blocks: 2
+  num_layers: 1  # reserved, unused by the current MLP architecture
+  num_heads: 4   # reserved, unused by the current MLP architecture
+  dropout: 0.0
+  use_budget_prior: true
+  use_extended_scalars: true   # P14f: 15 scalars (12 legacy + 3 early-confidence)
+  embedding_enabled: true      # P14f: emb_on arm -- real frozen generator candidate embedding
+
+reward:
+  mode: lm1b_quality_entropy_floor
+  scorer_model: gpt2
+  h_floor: 0.85
+  lambda_h: 8.0
+  lambda_rep4: 6.0
+  cost_penalty: 0.0
+
+grpo:
+  num_updates: 1000
+  group_size: 4
+  groups_per_update: 1
+  epochs: 1
+  policy_lr: 1.0e-4
+  clip_eps: 0.2
+  max_grad_norm: 1.0
+  eps_a: 1.0e-4
+
+logging:
+  log_every: 10
+  save_every: 50     # fallback cadence, superseded by eval_steps below
+  eval_every: 100    # fallback cadence, superseded by eval_steps below
+  eval_steps: [0, 25, 50, 75, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]
+  eval_steps_n_samples: 150
+
+hydra:
+  run:
+    dir: ${output_dir}
+  job:
+    chdir: true

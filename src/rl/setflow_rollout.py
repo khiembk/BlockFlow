@@ -29,6 +29,15 @@ from src.rl.adaptive_window import assert_initial_state_feasible_adaptive, manda
 from src.rl.local_window import assert_initial_state_feasible, eligible_positions, sample_feasible_local_subset
 
 NUM_SCALAR_FEATURES = 12
+# P14f: three early-confidence features (one-based solver-call convention,
+# matching P14d/P14e's `confidence_probe_calls`) appended after the legacy
+# 12. `NUM_SCALAR_FEATURES` (12) is kept unchanged so every existing
+# checkpoint/call site that never asks for the extended observation keeps
+# its exact original behavior -- see `_extract_adaptive_observation`'s
+# `early_confidence` parameter and `run_local_adaptive_episode`'s
+# `use_extended_scalars` flag.
+EARLY_CONFIDENCE_CALLS = (4, 8, 12)
+NUM_SCALAR_FEATURES_EXTENDED = NUM_SCALAR_FEATURES + len(EARLY_CONFIDENCE_CALLS)
 
 
 class NFECounter:
@@ -564,6 +573,7 @@ def _extract_adaptive_observation(
     W: int,
     length_norm: float = ADAPTIVE_CANVAS_LENGTH_DEFAULT,
     h_norm: float = ADAPTIVE_H_NORM_DEFAULT,
+    early_confidence: Optional[torch.Tensor] = None,
 ) -> tuple:
     """P14c (spec section 4): 12 consistently-scaled scalar features, one
     row per ELIGIBLE candidate (not the full active set -- unlike `_extract_
@@ -578,6 +588,16 @@ def _extract_adaptive_observation(
     `n/W`, rounds-remaining fraction `b/h_norm`, budget fraction
     `H/h_norm`, remaining-budget fraction `b/H`, and mandatory-window
     fraction `r/n`. This is the exact 12-feature list from spec section 4.
+
+    `early_confidence` (P14f, default `None` -- legacy 12-feature path,
+    byte-identical to every pre-P14f caller): an optional `(n,
+    len(EARLY_CONFIDENCE_CALLS))` tensor of per-candidate top-1
+    probabilities captured at intermediate solver calls (see
+    `run_local_adaptive_episode`'s `use_extended_scalars`), appended as 3
+    more columns -> 15 total. Already aligned with `q`'s candidate
+    dimension by construction (same `_solve_candidates` invocation, same
+    `n`), so no extra reordering is needed even through a sparse eligible
+    window.
     """
     probs = q.detach()[0]  # (n, V)
     top2 = probs.topk(2, dim=-1)
@@ -617,7 +637,17 @@ def _extract_adaptive_observation(
         ],
         dim=-1,
     )
-    assert scalars.shape[-1] == NUM_SCALAR_FEATURES
+    if early_confidence is not None:
+        early_confidence = early_confidence.to(device=scalars.device, dtype=scalars.dtype)
+        assert early_confidence.shape == (n, len(EARLY_CONFIDENCE_CALLS)), (
+            f"early_confidence shape {tuple(early_confidence.shape)} must be "
+            f"(n={n}, {len(EARLY_CONFIDENCE_CALLS)}) -- one row per eligible "
+            f"candidate, aligned with q's candidate dimension"
+        )
+        scalars = torch.cat([scalars, early_confidence], dim=-1)
+        assert scalars.shape[-1] == NUM_SCALAR_FEATURES_EXTENDED
+    else:
+        assert scalars.shape[-1] == NUM_SCALAR_FEATURES
     return scalars.detach().cpu().float(), logp_argmax.detach().cpu().float(), argmax_ids.detach().cpu().long()
 
 
@@ -635,6 +665,8 @@ def run_local_adaptive_episode(
     policy_version: int = 0,
     length_norm: Optional[float] = None,
     h_norm: Optional[float] = None,
+    use_extended_scalars: bool = False,
+    embedding_enabled: bool = True,
 ) -> LocalAdaptiveEpisodeTrace:
     """Runs one complete learned-adaptive-commitment episode from BOS.
 
@@ -656,6 +688,27 @@ def run_local_adaptive_episode(
     `mask_seed` seeds an explicit, independent `torch.Generator` passed to
     every `action_fn` call, so mask sampling never touches the generator-
     noise stream.
+
+    `use_extended_scalars` (P14f, default `False` -- legacy 12-feature path
+    unchanged for every existing caller): when `True`, captures per-
+    candidate top-1 probability at `EARLY_CONFIDENCE_CALLS` (one-based,
+    P14e's convention) during the SAME `_solve_candidates` call via the
+    confidence-probe instrumentation (no extra network calls), and appends
+    them as 3 more scalar columns (15 total). Candidate order is already
+    aligned with `q`'s own dimension by construction, so this is correct
+    through sparse eligible windows without any extra reordering logic.
+
+    `embedding_enabled` (P14f, default `True` -- legacy behavior unchanged):
+    when `False`, the per-candidate token embedding handed to `action_fn`
+    (and stored in the round record for GRPO replay) is replaced with
+    zeros of the SAME shape, immediately after the real embedding lookup --
+    so the actual committed token identities, generator embeddings used
+    for anything else, and the final `raw_full_ids` are completely
+    unaffected; only the POLICY's observation of candidate identity is
+    gated. Because the round record stores whatever `token_embeds` ends up
+    being (zeroed or real) at this single point, rollout and GRPO replay
+    always see byte-identical observations by construction -- no separate
+    replay-side gating is needed.
     """
     t_start = time.time()
     length = model.length
@@ -700,8 +753,11 @@ def run_local_adaptive_episode(
             eligible_t = torch.tensor(E, device=device_t, dtype=torch.long).unsqueeze(0)
 
             nfe_before = counter.count
+            confidence_probe_sink = [] if use_extended_scalars else None
             q = model._solve_candidates(
                 clean_ids, clean_positions_t, eligible_t, num_flow_steps, time_schedule=time_schedule,
+                confidence_probe_calls=set(EARLY_CONFIDENCE_CALLS) if use_extended_scalars else None,
+                confidence_probe_sink=confidence_probe_sink,
             )
             nfe_delta = counter.count - nfe_before
             assert nfe_delta == num_flow_steps, (
@@ -711,10 +767,20 @@ def run_local_adaptive_episode(
             assert q.shape[1] == n, f"solver received {q.shape[1]} candidates, expected eligible-window size {n}"
             assert n <= W, f"eligible window size {n} exceeds W={W}"
 
+            early_confidence = None
+            if use_extended_scalars:
+                by_call = {e["call_idx"]: e for e in confidence_probe_sink}
+                early_confidence = torch.stack(
+                    [by_call[c]["top1_prob"] for c in EARLY_CONFIDENCE_CALLS], dim=-1
+                )  # (n, len(EARLY_CONFIDENCE_CALLS)), already aligned with q's candidate dim
+
             scalars, endpoint_logp_all, argmax_ids = _extract_adaptive_observation(
                 q, E, f, A_before, n, b, effective_H, r, W, length_norm=length_norm, h_norm=h_norm,
+                early_confidence=early_confidence,
             )
             token_embeds = model.backbone.vocab_embed(argmax_ids.to(device_t)).detach().float().cpu()
+            if not embedding_enabled:
+                token_embeds = torch.zeros_like(token_embeds)
 
             is_deterministic = (n <= 1) or (r >= n)
             if is_deterministic:
