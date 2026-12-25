@@ -11,8 +11,7 @@ actually bind, since the ratio is ~1 before the one step that's taken).
 background: N=1000 eval at step 1000 for both arms** — see "Incomplete work" below.
 Everything else (full training, N=150 eval at every tracked checkpoint including the
 reconstructed `transformer` step 500, and discretionary acceptance-rate probes at every
-tracked step for both arms except `transformer`'s step 1000) is complete and reported
-here as final.
+tracked step for both arms) is now complete and reported here as final.
 
 ## 1. Training status
 
@@ -146,8 +145,7 @@ N=150) does not reliably surface.
 ## 4. Discretionary acceptance-rate-by-category
 
 P14f methodology reused as-is (top-100-by-frequency vs. other candidate tokens,
-discretionary rounds only). **Complete for both arms at steps 600/800; `transformer`'s
-step 1000 was still running when this report was last updated** — see "Incomplete work."
+discretionary rounds only). **Complete for both arms at all three tracked steps.**
 
 | Step | Arm | top100 rate | other rate | **ratio** |
 |---|---|---|---|---|
@@ -156,17 +154,18 @@ step 1000 was still running when this report was last updated** — see "Incompl
 | 800 | mlp | 0.243 (3035/12465) | 0.137 (1975/14461) | **1.78×** |
 | 800 | transformer | 0.179 (2579/14413) | 0.168 (2417/14350) | **1.06×** |
 | 1000 | mlp | 0.197 (2995/15205) | 0.111 (1980/17906) | **1.78×** |
-| 1000 | transformer | *pending* | | |
+| 1000 | transformer | 0.183 (2679/14672) | 0.152 (2320/15220) | **1.20×** |
 
 **This is the cleanest mechanistic confirmation in the whole report.** mlp develops and
-sustains a real, substantial common-token preference (1.39× → 1.78×, plateauing), over
-exactly the window its entropy and TTR are declining (Sec. 3). **transformer shows almost
-no such preference at either tracked step** (1.12× at 600, actually *declining further*
-toward parity at 1.06× by 800) — and this is precisely the arm whose entropy/TTR stay
-flat. The architecture that exhibits elevated common-token preference is the one that
-loses diversity; the architecture with near-parity acceptance is the one that doesn't.
-This is now a two-metric (acceptance-rate + entropy/TTR), two-checkpoint-consistent
-pattern, not a single coincidental correlation.
+sustains a real, substantial common-token preference (1.39× → 1.78× → 1.78×, climbing then
+plateauing), over exactly the window its entropy and TTR are declining (Sec. 3).
+**transformer's ratio stays in a tight 1.06-1.20× band across all three checkpoints** —
+essentially flat and close to parity, with no directional trend — and this is precisely
+the arm whose entropy/TTR also stay flat. The architecture that exhibits elevated,
+climbing common-token preference is the one that loses diversity; the architecture with
+consistently near-parity acceptance is the one that doesn't. This is now a two-metric
+(acceptance-rate + entropy/TTR), three-checkpoint-consistent pattern for both arms, not a
+single coincidental correlation.
 
 ## 5. Incomplete work (explicit, per the original task's own requirement)
 
@@ -175,8 +174,8 @@ Running in the background at the time of writing, to be added as a follow-up com
 1. **N=1000 final eval at step 1000** for both arms (FLM PPL, entropy, MAUVE with
    reference-subset variation) — the standard "final checkpoint" N=1000 comparison used
    elsewhere in this project (e.g. `sample_text/ba130000_best_checkpoint_1000samples.md`).
-2. **`transformer`'s discretionary acceptance-rate-by-category at step 1000** (mlp's full
-   trajectory and both arms' step 600/800 are already reported in Sec. 4).
+   This is the only piece remaining; everything else in this report (full N=150 trajectory,
+   both arms' acceptance-rate-by-category at all three tracked steps) is final.
 
 ## 6. Conclusion (provisional, pending the N=1000 eval in Sec. 5)
 
