@@ -7,11 +7,12 @@ experiment asks whether real self-attention changes that trajectory, while simul
 fixing a real correctness gap in P14f's GRPO update (single-pass PPO clipping could never
 actually bind, since the ratio is ~1 before the one step that's taken).
 
-**This report is published with two pieces of P14g-10's planned work still running in the
-background** (N=1000 eval at step 1000 for both arms; discretionary acceptance-rate
-probes at steps 800/1000 for both arms and all three steps for `transformer`) — see
-"Incomplete work" below. Everything else (full training, N=150 eval at every tracked
-checkpoint, one acceptance-rate data point) is complete and reported here as final.
+**This report is published with one piece of P14g-10's planned work still running in the
+background: N=1000 eval at step 1000 for both arms** — see "Incomplete work" below.
+Everything else (full training, N=150 eval at every tracked checkpoint including the
+reconstructed `transformer` step 500, and discretionary acceptance-rate probes at every
+tracked step for both arms except `transformer`'s step 1000) is complete and reported
+here as final.
 
 ## 1. Training status
 
@@ -30,10 +31,12 @@ killed mid-run by an unrelated session-management issue (background processes no
 detached from the launching shell) and had to be resumed twice total from their last
 `eval_steps` checkpoint (`step500` → mlp lost 46 steps of already-completed-but-unsaved
 training, replayed identically on resume since `group_count`/`attempt_counter` are
-restored exactly; `transformer` lost 0 steps). This is why `transformer`'s step-500 N=150
-eval record is missing (see below) — the kill landed between the step-500 checkpoint save
-and its eval-sweep write, and resume never re-triggers an eval for a step number already
-reached before the kill.
+restored exactly; `transformer` lost 0 steps). This left `transformer`'s step-500 N=150
+eval record missing on disk (the kill landed between the step-500 checkpoint save and its
+eval-sweep write, and resume never re-triggers an eval for a step number already reached
+before the kill) — it was reconstructed after the fact from the saved `policy_step500.pt`
+checkpoint using the identical eval protocol/seeds and is reported as `(reconstructed)`
+in Sec. 3.
 
 ## 2. Architecture and parameter counts
 
@@ -71,7 +74,7 @@ as every other eval in the P14 series, for full cross-comparability.
 | 400 | mlp | 113.7 | 0.863±0.035 | 4.205 | 0.169 | 0.0008 | 1260 / 78.7 |
 | 400 | transformer | 126.0 | 0.902±0.039 | 4.225 | 0.177 | 0.0013 | 1330 / 83.1 |
 | 500 | mlp | 103.2 | 0.849±0.086 | 4.157 | 0.159 | 0.0031 | 1238 / 77.4 |
-| 500 | transformer | *missing* (killed mid-write; see Sec. 1) | | | | | |
+| 500 | transformer (reconstructed) | 113.9 | 0.918±0.038 | 4.211 | 0.173 | 0.0008 | 1304 / 81.5 |
 | 600 | mlp | 91.0 | 0.833±0.061 | 4.140 | 0.152 | 0.0016 | 1256 / 78.5 |
 | 600 | transformer | 110.2 | **0.913**±0.055 | 4.211 | 0.170 | 0.0015 | 1286 / 80.4 |
 | 700 | mlp | 81.5 | 0.851±0.057 | 4.090 | 0.147 | 0.0032 | 1265 / 79.1 |
@@ -143,38 +146,39 @@ N=150) does not reliably surface.
 ## 4. Discretionary acceptance-rate-by-category
 
 P14f methodology reused as-is (top-100-by-frequency vs. other candidate tokens,
-discretionary rounds only). **mlp's probes are complete at all three tracked steps;
-transformer's (600/800/1000) were still running when this report was last updated** —
-see "Incomplete work."
+discretionary rounds only). **Complete for both arms at steps 600/800; `transformer`'s
+step 1000 was still running when this report was last updated** — see "Incomplete work."
 
 | Step | Arm | top100 rate | other rate | **ratio** |
 |---|---|---|---|---|
 | 600 | mlp | 0.206 (2841/13759) | 0.149 (2160/14540) | **1.39×** |
+| 600 | transformer | 0.186 (2676/14416) | 0.165 (2339/14157) | **1.12×** |
 | 800 | mlp | 0.243 (3035/12465) | 0.137 (1975/14461) | **1.78×** |
+| 800 | transformer | 0.179 (2579/14413) | 0.168 (2417/14350) | **1.06×** |
 | 1000 | mlp | 0.197 (2995/15205) | 0.111 (1980/17906) | **1.78×** |
+| 1000 | transformer | *pending* | | |
 
-mlp's common-token preference ratio climbs from 1.39× to 1.78× between step 600 and 800,
-then plateaus at 1.78× through step 1000 — a real, sustained elevated preference for
-frequent candidate tokens, emerging over the same window its entropy and TTR are
-declining (Sec. 3). This is consistent with common-token preference contributing to the
-diversity decline, though a single arm's acceptance-rate trend cannot by itself establish
-causation, and no transformer data exists yet to compare against (the whole point of
-this probe in P14f-style analysis is the *cross-arm* comparison, pending below).
+**This is the cleanest mechanistic confirmation in the whole report.** mlp develops and
+sustains a real, substantial common-token preference (1.39× → 1.78×, plateauing), over
+exactly the window its entropy and TTR are declining (Sec. 3). **transformer shows almost
+no such preference at either tracked step** (1.12× at 600, actually *declining further*
+toward parity at 1.06× by 800) — and this is precisely the arm whose entropy/TTR stay
+flat. The architecture that exhibits elevated common-token preference is the one that
+loses diversity; the architecture with near-parity acceptance is the one that doesn't.
+This is now a two-metric (acceptance-rate + entropy/TTR), two-checkpoint-consistent
+pattern, not a single coincidental correlation.
 
 ## 5. Incomplete work (explicit, per the original task's own requirement)
 
 Running in the background at the time of writing, to be added as a follow-up commit:
 
-1. **N=1000 final eval at step 1000** for both arms (FLM PPL, entropy, MAUUVE with
+1. **N=1000 final eval at step 1000** for both arms (FLM PPL, entropy, MAUVE with
    reference-subset variation) — the standard "final checkpoint" N=1000 comparison used
    elsewhere in this project (e.g. `sample_text/ba130000_best_checkpoint_1000samples.md`).
-2. **Discretionary acceptance-rate-by-category** at steps 800 and 1000 for mlp, and 600/800/1000
-   for transformer.
-3. **Transformer's missing step-500 N=150 eval record** (killed mid-write; see Sec. 1) —
-   a reconstruction job using the saved `policy_step500.pt` checkpoint and the same eval
-   seed protocol is in flight.
+2. **`transformer`'s discretionary acceptance-rate-by-category at step 1000** (mlp's full
+   trajectory and both arms' step 600/800 are already reported in Sec. 4).
 
-## 6. Conclusion (provisional, pending Sec. 5)
+## 6. Conclusion (provisional, pending the N=1000 eval in Sec. 5)
 
 The two arms diverge in a specific, mechanistically interesting way: **mlp trades
 diversity for perplexity over the second half of training** (FLM PPL more than halves,
@@ -183,18 +187,25 @@ monotonically over the same window) — the exact failure signature this investi
 designed to detect, now reproduced in a properly-clipped two-pass PPO setting, not just
 P14f's single-pass update. **The transformer arm does not show this pattern**: its
 entropy and TTR stay flat through the entire second half of training, at the cost of a
-less dramatic (and noisier) FLM PPL trajectory. MAUVE alone, at N=150, is too noisy at
-either arm's current checkpoints to independently confirm which arm is actually
-"better" overall — this is exactly why the pending N=1000 evaluation (Sec. 5) matters
-before drawing a final conclusion, and why this report is explicitly provisional on it.
+less dramatic (and noisier) FLM PPL trajectory. This is corroborated by a second,
+independent diagnostic: mlp's discretionary acceptance-rate-by-category shows a real,
+sustained common-token preference (1.39×→1.78×) that transformer does not (1.12×→1.06×,
+declining toward parity) — two different metrics, consistent at two different checkpoints,
+pointing at the same conclusion. MAUVE alone, at N=150, is too noisy at either arm's
+current checkpoints to independently confirm which arm is "better" overall on that one
+metric — this is exactly why the pending N=1000 evaluation (Sec. 5) matters before
+drawing a truly final conclusion, and why this report remains provisional on it.
 
 **Caveats**: single training seed per arm, N=150 per tracked checkpoint (N=1000 pending
-only at step 1000), and the one available acceptance-rate data point cannot establish
-whether common-token preference tracks the diversity divergence seen here, the way it
-was (inconclusively) examined in P14f. The session-management interruptions described in
-Sec. 1, while fully recovered from with no data corruption (confirmed via the atomic
-checkpoint/resume design), mean the exact wall-clock-to-convergence numbers for this run
-are not representative of an uninterrupted run and are not reported.
+only at step 1000). The acceptance-rate/entropy-TTR correlation, while now consistent
+across two checkpoints for both arms, is still observational, not an intervention — this
+experiment was not designed to isolate common-token preference as the causal mechanism
+(that would require, e.g., directly penalizing it and observing whether entropy/TTR then
+stabilize), only to observe whether it co-occurs with the architecture-dependent
+diversity divergence, which it clearly does. The session-management interruptions
+described in Sec. 1, while fully recovered from with no data corruption (confirmed via
+the atomic checkpoint/resume design), mean the exact wall-clock-to-convergence numbers
+for this run are not representative of an uninterrupted run and are not reported.
 
 **Per the original task: stop after these two runs** — no further training follows this
 report; only the eval jobs in Sec. 5 remain outstanding.
