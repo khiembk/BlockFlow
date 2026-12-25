@@ -53,7 +53,7 @@ vector), so there is no separate/divergent scoring path that could drift out
 of sync with the sampler.
 """
 import math
-from typing import Optional
+from typing import List, Optional
 
 import torch
 import torch.nn as nn
@@ -208,6 +208,102 @@ class ResidualMLPBlock(nn.Module):
         return x + self.fc2(F.gelu(self.fc1(self.norm(x))))
 
 
+def build_rope_cos_sin(positions: torch.Tensor, head_dim: int) -> tuple:
+    """P14g: standard rotary position embedding cos/sin tables, keyed by
+    TRUE absolute integer positions (not `0..n-1` sequence indices) -- the
+    eligible window `E` can have gaps (earlier out-of-order commits leave
+    holes in the unresolved set `U`, see `src.rl.adaptive_window`), so two
+    candidates separated by a large canvas gap must get a correspondingly
+    large relative-rotation difference, not be treated as adjacent just
+    because they are adjacent entries in `E`.
+
+    `positions`: `(n,)` long tensor, any nonnegative integers, not
+    necessarily sorted or contiguous. Returns `(cos, sin)`, each `(n,
+    head_dim)`, in the standard "duplicated-half" layout consumed by
+    `apply_rope`'s rotate-half formulation."""
+    if head_dim % 2 != 0:
+        raise ValueError(f"RoPE requires an even head_dim, got {head_dim}")
+    half = head_dim // 2
+    device = positions.device
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, dtype=torch.float32, device=device) / half))
+    pos = positions.to(dtype=torch.float32).unsqueeze(-1)  # (n, 1)
+    freqs = pos * inv_freq.unsqueeze(0)  # (n, half)
+    emb = torch.cat([freqs, freqs], dim=-1)  # (n, head_dim)
+    return emb.cos(), emb.sin()
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    x1, x2 = x[..., :half], x[..., half:]
+    return torch.cat([-x2, x1], dim=-1)
+
+
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """`x`: `(n, num_heads, head_dim)`. `cos`/`sin`: `(n, head_dim)`,
+    broadcast over the head dimension (RoPE is identical across heads,
+    only the per-position angle varies)."""
+    cos = cos.unsqueeze(1)
+    sin = sin.unsqueeze(1)
+    return x * cos + _rotate_half(x) * sin
+
+
+class TransformerEncoderBlockPreLN(nn.Module):
+    """P14g: one pre-LN bidirectional self-attention block with RoPE on
+    Q/K, operating on a SINGLE round's eligible-candidate set (batch size
+    1 in the sense that there is exactly one "sequence" -- the `n` active
+    candidates -- per call; see module-level design note in
+    `BudgetMaskPolicy.compute_adaptive_logits` for why this stays unbatched
+    across rounds/episodes rather than padding multiple rounds together).
+
+    `key_padding_mask` (optional `(n,)` bool, `True` = attendable): exists
+    so this block is CORRECT if ever reused with padded multi-round
+    batching in the future, even though no current call site passes
+    anything but `None` (every call's `n` already equals the real eligible
+    count for that one round -- no padding exists to mask in the current
+    per-round-unbatched usage). Masked-out keys receive `-inf` attention
+    score for every query, so they contribute zero weight after softmax
+    without ever letting one round's padding influence a real position's
+    output, and (by the same mechanism, when this is ever used across
+    distinct rounds/episodes in one padded batch) without leaking
+    information between episodes or rounds."""
+
+    def __init__(self, dim: int, num_heads: int, ffn_dim: int) -> None:
+        super().__init__()
+        if dim % num_heads != 0:
+            raise ValueError(f"dim={dim} must be divisible by num_heads={num_heads}")
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.norm1 = nn.LayerNorm(dim)
+        self.qkv = nn.Linear(dim, dim * 3)
+        self.out_proj = nn.Linear(dim, dim)
+        self.norm2 = nn.LayerNorm(dim)
+        self.ffn = nn.Sequential(nn.Linear(dim, ffn_dim), nn.GELU(), nn.Linear(ffn_dim, dim))
+
+    def forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+        key_padding_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        n, dim = x.shape
+        h = self.norm1(x)
+        qkv = self.qkv(h).view(n, 3, self.num_heads, self.head_dim)
+        q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]  # each (n, heads, head_dim)
+        q = apply_rope(q, cos, sin).transpose(0, 1)  # (heads, n, head_dim)
+        k = apply_rope(k, cos, sin).transpose(0, 1)
+        v = v.transpose(0, 1)
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)  # (heads, n, n)
+        if key_padding_mask is not None:
+            valid = key_padding_mask.to(dtype=torch.bool, device=x.device)
+            scores = scores.masked_fill(~valid.view(1, 1, n), float("-inf"))
+        attn = torch.softmax(scores, dim=-1)
+        out = torch.matmul(attn, v).transpose(0, 1).reshape(n, dim)  # (n, dim)
+        x = x + self.out_proj(out)
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+
+ARCHITECTURES = ("mlp", "transformer")
+
+
 class BudgetMaskPolicy(nn.Module):
     def __init__(
         self,
@@ -219,25 +315,51 @@ class BudgetMaskPolicy(nn.Module):
         dropout: float = 0.0,
         use_budget_prior: bool = True,
         residual_blocks: int = 0,
+        architecture: str = "mlp",
+        transformer_blocks: int = 2,
+        transformer_heads: int = 4,
+        transformer_ffn_dim: int = 512,
     ) -> None:
         super().__init__()
         del num_layers, num_heads  # reserved for a future shallow-transformer variant; unused by this MLP
+        if architecture not in ARCHITECTURES:
+            raise ValueError(f"architecture={architecture!r} must be one of {ARCHITECTURES}")
+        self.architecture = architecture
         self.use_budget_prior = use_budget_prior
-        self.input_proj = nn.Linear(token_embed_dim + num_scalar_features, hidden_dim)
-        self.pool_proj = nn.Linear(hidden_dim, hidden_dim)
-        self.combine = nn.Linear(hidden_dim * 2, hidden_dim)
-        # P14c: two independent pre-normalized residual MLP blocks inserted
-        # after `combine`, before the scalar head (spec section 4). Empty
-        # by default (`residual_blocks=0`), so every existing P14/P14a
-        # checkpoint, config, and call site is completely unaffected.
-        self.blocks = nn.ModuleList([ResidualMLPBlock(hidden_dim) for _ in range(residual_blocks)])
-        self.head = nn.Linear(hidden_dim, 1)
+        if architecture == "mlp":
+            self.input_proj = nn.Linear(token_embed_dim + num_scalar_features, hidden_dim)
+            self.pool_proj = nn.Linear(hidden_dim, hidden_dim)
+            self.combine = nn.Linear(hidden_dim * 2, hidden_dim)
+            # P14c: two independent pre-normalized residual MLP blocks inserted
+            # after `combine`, before the scalar head (spec section 4). Empty
+            # by default (`residual_blocks=0`), so every existing P14/P14a
+            # checkpoint, config, and call site is completely unaffected.
+            self.blocks = nn.ModuleList([ResidualMLPBlock(hidden_dim) for _ in range(residual_blocks)])
+            self.head = nn.Linear(hidden_dim, 1)
+        else:
+            # P14g: scalars-only input (no token embeddings concatenated at
+            # all, unlike the MLP's zero-but-present embedding slot -- see
+            # `compute_adaptive_logits`'s docstring for why). Bidirectional
+            # self-attention with RoPE over the eligible-candidate set,
+            # `transformer_blocks` pre-LN blocks, final LayerNorm, then a
+            # zero-initialized per-position head -- mirrors the MLP's
+            # zero-init exactly so both architectures' initial logits
+            # (prior + 0 residual) agree on identical states.
+            self.input_proj_t = nn.Linear(num_scalar_features, hidden_dim)
+            self.blocks_t = nn.ModuleList(
+                [TransformerEncoderBlockPreLN(hidden_dim, transformer_heads, transformer_ffn_dim)
+                 for _ in range(transformer_blocks)]
+            )
+            self.final_norm_t = nn.LayerNorm(hidden_dim)
+            self.head_t = nn.Linear(hidden_dim, 1)
+            self._transformer_head_dim = hidden_dim // transformer_heads
         self.dropout = nn.Dropout(dropout)
         # Residual logit starts at (near) zero so the initial policy matches
         # the budget-aware prior exactly (spec: "initialize residual near
-        # zero").
-        nn.init.zeros_(self.head.weight)
-        nn.init.zeros_(self.head.bias)
+        # zero") -- true for BOTH architectures.
+        head = self.head if architecture == "mlp" else self.head_t
+        nn.init.zeros_(head.weight)
+        nn.init.zeros_(head.bias)
 
     def _budget_prior_logit(self, b: int, A: Optional[int] = None, n: Optional[int] = None) -> float:
         """Default (P14/P14a): `p = clamp(1/b, 0.01, 0.99)`. P14c
@@ -265,10 +387,47 @@ class BudgetMaskPolicy(nn.Module):
             combined = block(combined)
         return combined
 
+    def _transformer_body(self, scalars: torch.Tensor, eligible_positions: List[int]) -> torch.Tensor:
+        """P14g: scalars-only input (no token embeddings -- `token_embeds`
+        is accepted by every public method for API parity with the MLP
+        architecture and because `embedding_enabled=False` already means
+        it's all-zero for both P14g arms, but it is never even concatenated
+        here, per spec: "Project only scalar features into the
+        Transformer... No token identities, vocabulary logits or generator
+        hidden states as controller inputs."). `eligible_positions`: the
+        TRUE absolute canvas positions of this round's `n` eligible
+        candidates (may have gaps -- see `build_rope_cos_sin`), required
+        (not optional) for this architecture."""
+        if eligible_positions is None:
+            raise ValueError(
+                "architecture='transformer' requires eligible_positions (the "
+                "true absolute canvas positions of this round's candidates) "
+                "for RoPE -- got None."
+            )
+        n = scalars.shape[0]
+        if len(eligible_positions) != n:
+            raise ValueError(
+                f"eligible_positions has length {len(eligible_positions)}, "
+                f"expected {n} (one per row of scalars)"
+            )
+        pos_t = torch.as_tensor(eligible_positions, dtype=torch.long, device=scalars.device)
+        cos, sin = build_rope_cos_sin(pos_t, self._transformer_head_dim)
+        h = self.input_proj_t(scalars)
+        h = self.dropout(h)
+        for block in self.blocks_t:
+            h = block(h, cos, sin)
+        return self.final_norm_t(h)
+
     def compute_logits(
         self, token_embeds: torch.Tensor, scalars: torch.Tensor, b: int, H: int
     ) -> torch.Tensor:
         del H  # already present as a scalar feature column; no separate use in this architecture
+        if self.architecture != "mlp":
+            raise NotImplementedError(
+                f"compute_logits (the non-adaptive P14/P14a path) is only "
+                f"implemented for architecture='mlp'; got {self.architecture!r}. "
+                f"P14c/P14f/P14g all use compute_adaptive_logits instead."
+            )
         combined = self._shared_body(token_embeds, scalars)
         residual = self.head(combined).squeeze(-1)  # (A,)
         if self.use_budget_prior:
@@ -276,14 +435,23 @@ class BudgetMaskPolicy(nn.Module):
         return residual
 
     def compute_adaptive_logits(
-        self, token_embeds: torch.Tensor, scalars: torch.Tensor, b: int, H: int, A: int, n: int
+        self, token_embeds: torch.Tensor, scalars: torch.Tensor, b: int, H: int, A: int, n: int,
+        eligible_positions: Optional[List[int]] = None,
     ) -> torch.Tensor:
         """P14c: identical shared body to `compute_logits`, but the
         budget-aware prior additionally uses `A` (global unresolved count)
-        and `n` (eligible-window size) -- see `_budget_prior_logit`."""
+        and `n` (eligible-window size) -- see `_budget_prior_logit`.
+
+        P14g: `eligible_positions` (default `None`, ignored by the MLP
+        architecture -- every pre-P14g call site is unaffected) is REQUIRED
+        when `architecture='transformer'` -- see `_transformer_body`."""
         del H
-        combined = self._shared_body(token_embeds, scalars)
-        residual = self.head(combined).squeeze(-1)  # (n,)
+        if self.architecture == "mlp":
+            combined = self._shared_body(token_embeds, scalars)
+            residual = self.head(combined).squeeze(-1)  # (n,)
+        else:
+            combined = self._transformer_body(scalars, eligible_positions)
+            residual = self.head_t(combined).squeeze(-1)  # (n,)
         if self.use_budget_prior:
             return self._budget_prior_logit(b, A=A, n=n) + residual
         return residual
@@ -320,16 +488,21 @@ class BudgetMaskPolicy(nn.Module):
         r: int,
         n: int,
         generator: Optional[torch.Generator] = None,
+        eligible_positions: Optional[List[int]] = None,
     ) -> tuple:
         """P14c dispatch (spec section 3): `r >= n` or `n <= 1` is the fully
         deterministic case (commit the entire eligible window; logprob
         0.0, no network forward pass needed since nothing is learned from a
         decision that was never actually made). Otherwise samples under
         `partial_forced_bernoulli_sample`, which itself further delegates
-        to the plain nonempty-Bernoulli distribution when `r == 0`."""
+        to the plain nonempty-Bernoulli distribution when `r == 0`.
+
+        `eligible_positions` (P14g, default `None`): forwarded to
+        `compute_adaptive_logits`; ignored by the MLP architecture, required
+        by the transformer architecture."""
         if n <= 1 or r >= n:
             return torch.ones(n, dtype=torch.bool), torch.tensor(0.0)
-        logits = self.compute_adaptive_logits(token_embeds, scalars, b, H, A, n)
+        logits = self.compute_adaptive_logits(token_embeds, scalars, b, H, A, n, eligible_positions=eligible_positions)
         return partial_forced_bernoulli_sample(logits, r, generator=generator)
 
     def adaptive_log_prob(
@@ -342,8 +515,9 @@ class BudgetMaskPolicy(nn.Module):
         A: int,
         r: int,
         n: int,
+        eligible_positions: Optional[List[int]] = None,
     ) -> torch.Tensor:
         if n <= 1 or r >= n:
             return torch.tensor(0.0)
-        logits = self.compute_adaptive_logits(token_embeds, scalars, b, H, A, n)
+        logits = self.compute_adaptive_logits(token_embeds, scalars, b, H, A, n, eligible_positions=eligible_positions)
         return partial_forced_bernoulli_logprob(logits, r, mask)

@@ -312,7 +312,7 @@ class TestBudgetMaskPolicyAdaptive:
 def _random_action_fn_factory(py_seed):
     py_rng = random.Random(py_seed)
 
-    def action_fn(scalars, token_embeds, b, H, A, r, n, rng):
+    def action_fn(scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=None):
         if r >= n:
             mask = torch.ones(n, dtype=torch.bool)
             return mask, torch.tensor(0.0)
@@ -352,7 +352,7 @@ class TestRunLocalAdaptiveEpisodeIntegration:
     def test_early_completion_possible_with_aggressive_commits(self):
         model = make_tiny_setflow(seed=44)
 
-        def greedy_action_fn(scalars, token_embeds, b, H, A, r, n, rng):
+        def greedy_action_fn(scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=None):
             mask = torch.ones(n, dtype=torch.bool)  # always commit the whole eligible window
             from src.rl.budget_mask_policy import partial_forced_bernoulli_logprob
 
@@ -407,7 +407,7 @@ class TestRunLocalAdaptiveEpisodeIntegration:
     def test_mask_violating_mandatory_prefix_raises(self):
         model = make_tiny_setflow(seed=58)
 
-        def bad_action_fn(scalars, token_embeds, b, H, A, r, n, rng):
+        def bad_action_fn(scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=None):
             mask = torch.zeros(n, dtype=torch.bool)
             if n > 0:
                 mask[-1] = True  # never satisfies a mandatory prefix with r>0

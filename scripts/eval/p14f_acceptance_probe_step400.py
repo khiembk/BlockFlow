@@ -28,9 +28,23 @@ BASE_SEED = 1500000
 def load_policy(path, token_embed_dim):
     ck = torch.load(path, map_location="cpu", weights_only=False)
     schema = ck["feature_schema"]
+    policy_cfg = ck.get("resolved_config", {}).get("policy", {})
+    # P14g: architecture-aware loading -- `hidden_dim`/`residual_blocks` were
+    # previously hardcoded to P14f's MLP shape (218/2), which would silently
+    # build the WRONG-shaped policy (and then fail `load_state_dict` with a
+    # confusing shape-mismatch error) for any non-P14f checkpoint. Read
+    # everything from the checkpoint's own `feature_schema` (falling back to
+    # `resolved_config.policy`, then P14f's legacy defaults) instead.
+    architecture = schema.get("architecture", policy_cfg.get("architecture", "mlp"))
     policy = BudgetMaskPolicy(
         token_embed_dim=token_embed_dim, num_scalar_features=schema["num_scalar_features"],
-        hidden_dim=218, num_layers=1, num_heads=4, dropout=0.0, use_budget_prior=True, residual_blocks=2,
+        hidden_dim=schema.get("hidden_dim", policy_cfg.get("hidden_dim", 218)),
+        num_layers=1, num_heads=4, dropout=0.0, use_budget_prior=True,
+        residual_blocks=int(policy_cfg.get("residual_blocks", 2)),
+        architecture=architecture,
+        transformer_blocks=int(schema.get("transformer_blocks", policy_cfg.get("transformer_blocks", 2))),
+        transformer_heads=int(schema.get("transformer_heads", policy_cfg.get("transformer_heads", 4))),
+        transformer_ffn_dim=int(schema.get("transformer_ffn_dim", policy_cfg.get("transformer_ffn_dim", 512))),
     )
     policy.load_state_dict(ck["policy_state_dict"])
     policy.eval()
@@ -63,8 +77,10 @@ def main():
 
     stats = new_stats()
 
-    def action_fn(scalars, token_embeds, b, H_, A, r, n, rng):
-        return policy.sample_adaptive_action(scalars, token_embeds, b, H_, A, r, n, rng)
+    def action_fn(scalars, token_embeds, b, H_, A, r, n, rng, eligible_positions=None):
+        return policy.sample_adaptive_action(
+            scalars, token_embeds, b, H_, A, r, n, rng, eligible_positions=eligible_positions,
+        )
 
     for i in range(N_EPISODES):
         seed = BASE_SEED + i

@@ -215,22 +215,24 @@ often than other candidates when it has an actual discretionary choice.
 | 600 | 0.235 (3033/12884) | 0.110 (1738/15843) | **2.15×** | 0.301 (3108/10344) | 0.158 (1893/11975) | **1.90×** |
 | 700 | 0.263 (3330/12676) | 0.088 (1358/15415) | **2.98×** | 0.211 (3128/14815) | 0.096 (1773/18438) | **2.20×** |
 | 800 | 0.220 (2987/13609) | 0.146 (1982/13596) | **1.51×** | 0.237 (2915/12286) | 0.152 (2094/13750) | **1.56×** |
-| 900 | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
+| 900 | 0.211 (2998/14205) | 0.148 (1965/13244) | **1.42×** | 0.279 (3068/10981) | 0.153 (1932/12614) | **1.82×** |
 | 1000 | 0.236 (3310/14015) | 0.107 (1537/14360) | **2.21×** | 0.131 (2098/16036) | 0.122 (1895/15593) | **1.08×** |
 
-Step 900's probe for both arms was still running when this report was written and will
-be appended if/when it completes; nothing else in this report depends on it.
+(Step 900's probe completed after the initial version of this report was written; the
+row above is the final, complete value, not an estimate.)
 
 **This does not cleanly support "common-token preference causes the collapse."**
-`emb_on` holds a persistent, roughly stable 1.5-3.0× common-token preference from step
+`emb_on` holds a persistent, roughly stable 1.4-3.0× common-token preference from step
 400 onward, including at step 1000 where it is catastrophically collapsed. `emb_off`'s
-preference *peaks* at step 500 (2.37×, while MAUVE is only moderately degraded at
-0.725) and then *declines* toward near-parity by step 1000 (1.08×, while MAUVE has just
-dropped to 0.211). If anything, `emb_off`'s common-token preference is *lower* right
-when its diversity is also dropping, which is the opposite of what a simple
-"more common-token preference → more collapse" story predicts. The acceptance-rate
-signal and the MAUVE/TTR signal are not moving together in either arm in a way that
-supports a clean causal story from this data alone.
+preference ratio moves non-monotonically — it rises from step 400 (1.50×) to a peak at
+step 500 (2.37×, while MAUVE is only moderately degraded at 0.725), dips back to
+1.56-1.90× through 600-800 (while MAUVE stays healthy, 0.81-0.87), *rises again* to
+1.82× at step 900 (MAUVE still healthy at 0.759), and then *collapses toward parity*
+at step 1000 (1.08×) in the same window its MAUVE also crashes to 0.211. So `emb_off`'s
+common-token preference is *lower*, not higher, right when its diversity finally drops —
+the opposite of what a simple "more common-token preference → more collapse" story
+predicts. The acceptance-rate signal and the MAUVE/TTR signal are not moving together
+in either arm in a way that supports a clean causal story from this data alone.
 
 ## 7. Sample inspection
 

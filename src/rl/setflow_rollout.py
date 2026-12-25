@@ -787,7 +787,9 @@ def run_local_adaptive_episode(
                 mask = torch.ones(n, dtype=torch.bool)
                 old_logprob = torch.tensor(0.0)
             else:
-                mask, old_logprob = action_fn(scalars, token_embeds, b, effective_H, A_before, r, n, mask_rng)
+                mask, old_logprob = action_fn(
+                    scalars, token_embeds, b, effective_H, A_before, r, n, mask_rng, eligible_positions=E,
+                )
                 mask = mask.to(dtype=torch.bool)
                 if r > 0 and not bool(mask[:r].all()):
                     raise RuntimeError(

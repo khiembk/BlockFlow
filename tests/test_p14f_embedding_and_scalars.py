@@ -24,7 +24,7 @@ def _make_policy(token_embed_dim, num_scalar_features):
     return policy
 
 
-def _always_commit_full_window_action_fn(scalars, token_embeds, b, H, A, r, n, rng):
+def _always_commit_full_window_action_fn(scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=None):
     mask = torch.ones(n, dtype=torch.bool)
     lp = partial_forced_bernoulli_logprob(torch.zeros(n), r, mask) if r < n else torch.tensor(0.0)
     return mask, lp
@@ -114,9 +114,9 @@ def test_embedding_disabled_zeros_token_embeds_passed_to_action_fn():
     model = make_tiny_setflow(seed=30)
     captured = []
 
-    def spy_action_fn(scalars, token_embeds, b, H, A, r, n, rng):
+    def spy_action_fn(scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=None):
         captured.append(token_embeds.clone())
-        return _always_commit_full_window_action_fn(scalars, token_embeds, b, H, A, r, n, rng)
+        return _always_commit_full_window_action_fn(scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=eligible_positions)
 
     run_local_adaptive_episode(
         model, H=4, W=4, action_fn=spy_action_fn, num_flow_steps=16,
@@ -132,9 +132,9 @@ def test_embedding_enabled_passes_real_vocab_embedding_lookup():
     captured_embeds = []
     captured_ids = []
 
-    def spy_action_fn(scalars, token_embeds, b, H, A, r, n, rng):
+    def spy_action_fn(scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=None):
         captured_embeds.append(token_embeds.clone())
-        return _always_commit_full_window_action_fn(scalars, token_embeds, b, H, A, r, n, rng)
+        return _always_commit_full_window_action_fn(scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=eligible_positions)
 
     # Monkeypatch-free: re-derive the expected embedding from argmax_ids stored per round after the fact.
     trace = run_local_adaptive_episode(
@@ -210,8 +210,10 @@ def test_replay_logprob_matches_rollout_on_discretionary_rounds():
     token_embed_dim = model.backbone.vocab_embed.embedding.shape[-1]
     policy = _make_policy(token_embed_dim, NUM_SCALAR_FEATURES_EXTENDED)
 
-    def action_fn(scalars, token_embeds, b, H, A, r, n, rng, _policy=policy):
-        return _policy.sample_adaptive_action(scalars, token_embeds, b, H, A, r, n, rng)
+    def action_fn(scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=None, _policy=policy):
+        return _policy.sample_adaptive_action(
+            scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=eligible_positions,
+        )
 
     for embedding_enabled in (True, False):
         trace = run_local_adaptive_episode(

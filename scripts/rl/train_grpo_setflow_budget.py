@@ -23,7 +23,7 @@ from scripts.eval.generate_samples_setflow import resolve_special_ids
 from scripts.eval.generate_samples_setflow_budget import adaptive_trace_to_record, run_local_adaptive_record
 from scripts.eval.token_diversity import token_diversity_diagnostics
 from scripts.utils import register_useful_resolvers, set_seed
-from src.rl.adaptive_grpo import AdaptiveGroupSample, adaptive_grpo_update
+from src.rl.adaptive_grpo import AdaptiveGroupSample, adaptive_grpo_two_pass_update, adaptive_grpo_update
 from src.rl.budget_grpo import BudgetGroupSample, budget_grpo_update
 from src.rl.budget_mask_policy import BudgetMaskPolicy
 from src.rl.budget_rewards import (
@@ -251,6 +251,10 @@ def main(cfg: DictConfig) -> None:
     # that never sets `policy.use_extended_scalars`.
     use_extended_scalars = bool(cfg.policy.get("use_extended_scalars", False))
     embedding_enabled = bool(cfg.policy.get("embedding_enabled", True))
+    # P14g: architecture option ("mlp" default, byte-identical to every
+    # pre-P14g config; "transformer" opts into the new attention-based
+    # controller) -- see src/rl/budget_mask_policy.py.
+    architecture = cfg.policy.get("architecture", "mlp")
     policy_kwargs = dict(
         token_embed_dim=token_embed_dim,
         num_scalar_features=NUM_SCALAR_FEATURES_EXTENDED if use_extended_scalars else NUM_SCALAR_FEATURES,
@@ -260,6 +264,10 @@ def main(cfg: DictConfig) -> None:
         dropout=cfg.policy.dropout,
         use_budget_prior=cfg.policy.use_budget_prior,
         residual_blocks=int(cfg.policy.get("residual_blocks", 0)),
+        architecture=architecture,
+        transformer_blocks=int(cfg.policy.get("transformer_blocks", 2)),
+        transformer_heads=int(cfg.policy.get("transformer_heads", 4)),
+        transformer_ffn_dim=int(cfg.policy.get("transformer_ffn_dim", 512)),
     )
     policy = BudgetMaskPolicy(**policy_kwargs)
     optimizer = torch.optim.AdamW(policy.parameters(), lr=cfg.grpo.policy_lr)
@@ -288,8 +296,12 @@ def main(cfg: DictConfig) -> None:
     reward_fn = _build_reward_fn(cfg, scorer_holder, tokenizer)
 
     if rollout_mode == "local_adaptive":
+        two_pass_ppo = bool(cfg.grpo.get("two_pass_ppo", False))
         try:
-            _run_local_adaptive_training_loop(cfg, policy, optimizer, pool, model, tokenizer, loaded, reward_fn, output_dir, device, num_trainable)
+            if two_pass_ppo:
+                _run_local_adaptive_two_pass_training_loop(cfg, policy, optimizer, pool, model, tokenizer, loaded, reward_fn, output_dir, device, num_trainable)
+            else:
+                _run_local_adaptive_training_loop(cfg, policy, optimizer, pool, model, tokenizer, loaded, reward_fn, output_dir, device, num_trainable)
         finally:
             if pool is not None:
                 pool.shutdown()
@@ -704,8 +716,10 @@ def _run_local_adaptive_training_loop(cfg, policy, optimizer, pool, model, token
                 else:
                     episodes = []
                     for gen_seed, mask_seed in seed_pairs:
-                        def action_fn(scalars, token_embeds, b, h_eff, A, r, n, rng, _policy=policy):
-                            return _policy.sample_adaptive_action(scalars, token_embeds, b, h_eff, A, r, n, rng)
+                        def action_fn(scalars, token_embeds, b, h_eff, A, r, n, rng, eligible_positions=None, _policy=policy):
+                            return _policy.sample_adaptive_action(
+                                scalars, token_embeds, b, h_eff, A, r, n, rng, eligible_positions=eligible_positions,
+                            )
 
                         episode = run_local_adaptive_episode(
                             model, H=H, W=W, action_fn=action_fn,
@@ -822,6 +836,429 @@ def _run_local_adaptive_training_loop(cfg, policy, optimizer, pool, model, token
     log.info(
         "P14c training complete: %d successful updates (target %d), %d total attempts, trainable_params=%d",
         seq_idx, len(target_sequence), attempt_counter, num_trainable,
+    )
+
+
+def _commitment_size_histogram_by_thirds(episodes: list) -> dict:
+    """P14g diagnostics (spec section 4): commitment sizes 1/2/3/4+, bucketed
+    by which third of an episode's generation progress (round index) they
+    occurred in, with discretionary-only (`not round.is_deterministic`)
+    counts reported separately from all rounds."""
+    def bucket(sz):
+        return str(sz) if sz <= 3 else "4+"
+
+    def _empty():
+        return {0: {"1": 0, "2": 0, "3": 0, "4+": 0}, 1: {"1": 0, "2": 0, "3": 0, "4+": 0}, 2: {"1": 0, "2": 0, "3": 0, "4+": 0}}
+
+    all_hist, disc_hist = _empty(), _empty()
+    for ep in episodes:
+        total_rounds = len(ep.rounds)
+        for r in ep.rounds:
+            third = min(2, int(3 * r.round_idx / max(total_rounds, 1)))
+            sz_key = bucket(len(r.committed_positions))
+            all_hist[third][sz_key] += 1
+            if not r.is_deterministic:
+                disc_hist[third][sz_key] += 1
+    return {"all_positions_by_third": all_hist, "discretionary_only_by_third": disc_hist}
+
+
+def _append_jsonl(path: str, row: dict) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a") as f:
+        f.write(json.dumps(row, default=str) + "\n")
+
+
+def _save_adaptive_checkpoint_two_pass(output_dir, tag, policy, optimizer, target_sequence, group_count, optimizer_step_count, attempt_counter, loaded, cfg):
+    """P14g: sibling of `_save_adaptive_checkpoint` for the two-pass loop --
+    kept separate (not a modification of the P14c/P14f checkpoint writer)
+    so the already-validated legacy checkpoint format/consumers are
+    untouched. Stores `group_count` AND `optimizer_step_count` as distinct
+    fields (spec: "both step counters restored" on resume) and records
+    `architecture`/`transformer_*` in `feature_schema` so eval scripts never
+    have to guess which controller body a checkpoint was trained with."""
+    use_extended_scalars = bool(cfg.policy.get("use_extended_scalars", False))
+    embedding_enabled = bool(cfg.policy.get("embedding_enabled", True))
+    architecture = cfg.policy.get("architecture", "mlp")
+    ckpt_path = os.path.join(output_dir, f"policy_step{optimizer_step_count}.pt")
+    tmp_path = ckpt_path + ".tmp"
+    torch.save(
+        {
+            "policy_state_dict": policy.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "global_step": optimizer_step_count,  # backward-compat field name -- now means OPTIMIZER steps
+            "group_count": group_count,
+            "optimizer_step_count": optimizer_step_count,
+            "attempt_counter": attempt_counter,
+            "target_sequence": target_sequence,
+            "rng_state": torch.get_rng_state(),
+            "python_rng_state": random.getstate(),
+            "generator_checkpoint_path": loaded.checkpoint_path,
+            "generator_checkpoint_sha256": loaded.checkpoint_sha256,
+            "generator_batch": loaded.batch,
+            "generator_run_name": loaded.run_name,
+            "feature_schema": {
+                "num_scalar_features": NUM_SCALAR_FEATURES_EXTENDED if use_extended_scalars else NUM_SCALAR_FEATURES,
+                "feature_names": ADAPTIVE_SCALAR_FEATURE_NAMES_EXTENDED if use_extended_scalars else ADAPTIVE_SCALAR_FEATURE_NAMES,
+                "length_norm": ADAPTIVE_CANVAS_LENGTH_DEFAULT,
+                "h_norm": ADAPTIVE_H_NORM_DEFAULT,
+                "embedding_enabled": embedding_enabled,
+                "architecture": architecture,
+                "transformer_blocks": int(cfg.policy.get("transformer_blocks", 2)),
+                "transformer_heads": int(cfg.policy.get("transformer_heads", 4)),
+                "transformer_ffn_dim": int(cfg.policy.get("transformer_ffn_dim", 512)),
+                "hidden_dim": int(cfg.policy.hidden_dim),
+            },
+            "resolved_config": OmegaConf.to_container(cfg, resolve=True),
+        },
+        tmp_path,
+    )
+    os.replace(tmp_path, ckpt_path)
+    log.info("Saved policy checkpoint to %s (group_count=%d, optimizer_step_count=%d)", ckpt_path, group_count, optimizer_step_count)
+    return ckpt_path
+
+
+def _ppo2_step_diagnostics(H, episodes, reward_results, epoch_stat, group_count, optimizer_step_count, attempt_counter, pass_idx, group_wall_sec, special_ids) -> dict:
+    """P14g per-successful-optimizer-step diagnostics (spec section 4):
+    policy movement (from `adaptive_grpo_two_pass_update`'s per-epoch
+    stats), reward components with a reward-reconstruction check, commitment
+    behavior (incl. the by-thirds size histogram), and cost. One row is
+    written per successful `optimizer.step()` -- `pass_idx` (0 or 1 for
+    `epochs=2`) distinguishes the two passes of the SAME group, which share
+    the same rollout/reward/commitment data but have their OWN policy-
+    movement stats."""
+    texts = [ep.decoded_text or "" for ep in episodes]
+    n = max(len(texts), 1)
+    counts: dict = {}
+    for t in texts:
+        counts[t] = counts.get(t, 0) + 1
+    unique_fraction = len(counts) / n
+    dominant_share = max(counts.values()) / n if counts else 0.0
+
+    diag_list = [
+        token_diversity_diagnostics(raw_full_ids=ep.raw_full_ids, seed_len=1, special_ids=special_ids)
+        for ep in episodes
+    ]
+    entropy_raw = [d["views"]["raw_continuation_only"]["entropy_nats"] for d in diag_list]
+    entropy_filtered = [d["views"]["continuation_no_special_ids"]["entropy_nats"] for d in diag_list]
+
+    action_sizes = [len(r.committed_positions) for ep in episodes for r in ep.rounds]
+    mandatory_sizes = [r.r for ep in episodes for r in ep.rounds]
+    optional_sizes = [len(r.committed_positions) - r.r for ep in episodes for r in ep.rounds]
+    num_deterministic_rounds = sum(1 for ep in episodes for r in ep.rounds if r.is_deterministic)
+    total_rounds = sum(len(ep.rounds) for ep in episodes)
+    early_finish = sum(1 for ep in episodes if ep.actual_rounds < ep.effective_H)
+    nfes = [ep.actual_nfe for ep in episodes]
+    elapsed = [ep.elapsed_sec for ep in episodes]
+    forced_token_fraction = sum(mandatory_sizes) / max(sum(action_sizes), 1)
+
+    def _mean(xs):
+        return sum(xs) / len(xs) if xs else 0.0
+
+    def _std(xs):
+        if len(xs) < 2:
+            return 0.0
+        m = _mean(xs)
+        return (sum((x - m) ** 2 for x in xs) / len(xs)) ** 0.5
+
+    rewards = [r["reward"] for r in reward_results]
+    nlls = [r["mean_nll"] for r in reward_results]
+    hs = [r["h"] for r in reward_results]
+    rep4s = [r["rep4"] for r in reward_results]
+    h_floor = reward_results[0].get("h_floor") if reward_results else None
+    lambda_h = reward_results[0].get("lambda_h") if reward_results else None
+    lambda_rep4 = reward_results[0].get("lambda_rep4") if reward_results else None
+    below_floor_frac = (
+        sum(1 for h in hs if h < h_floor) / max(len(hs), 1) if h_floor is not None else None
+    )
+    entropy_penalty = [lambda_h * max(0.0, h_floor - h) for h in hs] if (h_floor is not None and lambda_h is not None) else None
+    rep4_penalty = [lambda_rep4 * r4 for r4 in rep4s] if lambda_rep4 is not None else None
+    if entropy_penalty is not None and rep4_penalty is not None:
+        reconstructed = [-nll - ep_pen - r4_pen for nll, ep_pen, r4_pen in zip(nlls, entropy_penalty, rep4_penalty)]
+        max_reward_reconstruction_error = max((abs(a - b) for a, b in zip(rewards, reconstructed)), default=0.0)
+    else:
+        max_reward_reconstruction_error = None
+
+    # NOTE: GPU memory is read from the MAIN training process only -- with
+    # pooled rollout workers (num_workers>1), actual generator NFE compute
+    # happens in separate worker subprocesses with their own CUDA contexts,
+    # invisible to `torch.cuda.max_memory_allocated()` here. This number
+    # reflects the main process's own footprint (chiefly the GPT2-Small
+    # reward scorer), not the full job's GPU usage.
+    gpu_mem_bytes = torch.cuda.max_memory_allocated() if torch.cuda.is_available() else None
+
+    return {
+        "group_count": group_count,
+        "optimizer_step_count": optimizer_step_count,
+        "attempt_counter": attempt_counter,
+        "pass_idx": pass_idx,
+        "H": H,
+        "loss": epoch_stat.get("loss"),
+        "grad_norm_pre_clip": epoch_stat.get("grad_norm"),
+        "mean_ratio": epoch_stat.get("mean_ratio"),
+        "min_ratio": epoch_stat.get("min_ratio"),
+        "max_ratio": epoch_stat.get("max_ratio"),
+        "out_of_range_fraction": epoch_stat.get("out_of_range_fraction"),
+        "clip_active_fraction": epoch_stat.get("clip_active_fraction"),
+        "max_abs_logp_delta_pre_step": epoch_stat.get("max_abs_logp_delta"),
+        "p95_abs_log_ratio_pre_step": epoch_stat.get("p95_abs_log_ratio_pre_step"),
+        "post_step_sampled_kl": epoch_stat.get("post_step_sampled_kl"),
+        "post_step_p95_abs_log_ratio": epoch_stat.get("post_step_p95_abs_log_ratio"),
+        "post_step_out_of_range_fraction": epoch_stat.get("post_step_out_of_range_fraction"),
+        "num_stochastic_terms": epoch_stat.get("num_stochastic_terms"),
+        "num_nonzero_advantage_trajectories": epoch_stat.get("num_nonzero_advantage_trajectories"),
+        "mean_reward": _mean(rewards), "std_reward": _std(rewards),
+        "mean_nll": _mean(nlls), "std_nll": _std(nlls),
+        "mean_normalized_entropy_h": _mean(hs),
+        "fraction_below_h_floor": below_floor_frac,
+        "mean_entropy_penalty_weighted": _mean(entropy_penalty) if entropy_penalty is not None else None,
+        "mean_rep4": _mean(rep4s),
+        "mean_rep4_penalty_weighted": _mean(rep4_penalty) if rep4_penalty is not None else None,
+        "max_reward_reconstruction_error": max_reward_reconstruction_error,
+        "mean_entropy_raw": _mean(entropy_raw),
+        "mean_entropy_filtered": _mean(entropy_filtered),
+        "duplicate_rate": 1.0 - unique_fraction,
+        "dominant_output_share": dominant_share,
+        "mean_action_size": _mean(action_sizes),
+        "mean_mandatory_size": _mean(mandatory_sizes),
+        "mean_optional_size": _mean(optional_sizes),
+        "fully_deterministic_round_fraction": num_deterministic_rounds / max(total_rounds, 1),
+        "forced_token_fraction": forced_token_fraction,
+        "mean_nfe": _mean(nfes),
+        "early_finish_rate": early_finish / max(len(episodes), 1),
+        "commitment_size_histogram_by_thirds": _commitment_size_histogram_by_thirds(episodes),
+        "num_episodes_this_group": len(episodes),
+        "group_wall_sec": group_wall_sec,
+        "mean_wall_sec_per_episode": _mean(elapsed),
+        "gpu_max_memory_allocated_bytes_main_process": gpu_mem_bytes,
+    }
+
+
+def _flush_ppo2_diagnostics(rows: list) -> None:
+    if not rows:
+        return
+    numeric_keys = [k for k in rows[0] if isinstance(rows[0][k], (int, float)) and not isinstance(rows[0][k], bool)]
+    agg = {}
+    for k in numeric_keys:
+        vals = [r[k] for r in rows if r.get(k) is not None]
+        if vals:
+            agg[k] = sum(vals) / len(vals)
+    log.info(
+        "P14g diagnostics summary over last %d optimizer step(s) (up to optimizer_step_count=%d, group_count=%d): %s",
+        len(rows), rows[-1]["optimizer_step_count"], rows[-1]["group_count"], json.dumps(agg),
+    )
+
+
+def _run_local_adaptive_two_pass_training_loop(cfg, policy, optimizer, pool, model, tokenizer, loaded, reward_fn, output_dir, device, num_trainable):
+    """P14g training loop (spec section 3): atomic two-pass (or N-pass)
+    clipped-PPO GRPO over one frozen-behavior-policy group per iteration, via
+    `adaptive_grpo_two_pass_update`. `cfg.grpo.num_updates` means the TOTAL
+    number of successful `optimizer.step()` calls (e.g. 1000), NOT the
+    number of groups -- `num_groups_target = num_updates // epochs` (500 for
+    epochs=2) is the actual outer-loop bound, so this never runs
+    `num_updates` groups with two passes each (which would silently double
+    the intended step budget). `group_count` and `optimizer_step_count` are
+    tracked and checkpointed separately; every checkpoint tag, eval trigger,
+    and the final log line are keyed off `optimizer_step_count` alone.
+    """
+    train_rounds = sorted(set(int(h) for h in cfg.budget.train_rounds))
+    if len(train_rounds) < 1:
+        raise ValueError("budget.train_rounds must list at least one H for local_adaptive training.")
+    epochs = int(cfg.grpo.epochs)
+    if epochs < 1:
+        raise ValueError(f"grpo.epochs={epochs} must be >= 1 for the two-pass path.")
+    num_updates = int(cfg.grpo.num_updates)  # TOTAL OPTIMIZER STEPS target (P14g semantics)
+    if num_updates % epochs != 0:
+        raise ValueError(
+            f"grpo.num_updates={num_updates} (total optimizer steps) must be evenly "
+            f"divisible by grpo.epochs={epochs} (passes per group)."
+        )
+    num_groups_target = num_updates // epochs
+    per_h_count = num_groups_target // len(train_rounds)
+    if per_h_count * len(train_rounds) != num_groups_target:
+        raise ValueError(
+            f"num_groups_target={num_groups_target} does not split evenly across "
+            f"{len(train_rounds)} H values in budget.train_rounds={train_rounds}."
+        )
+    W = int(cfg.policy.window)
+    use_extended_scalars = bool(cfg.policy.get("use_extended_scalars", False))
+    embedding_enabled = bool(cfg.policy.get("embedding_enabled", True))
+    eval_steps = cfg.logging.get("eval_steps", None)
+    eval_steps = sorted(set(int(s) for s in eval_steps)) if eval_steps else None
+    eval_steps_n_samples = int(cfg.logging.get("eval_steps_n_samples", 150))
+    diagnostics_every = int(cfg.logging.get("diagnostics_every", 10))
+
+    special_ids = resolve_special_ids(tokenizer)
+
+    group_count = 0
+    optimizer_step_count = 0
+    attempt_counter = 0
+    target_sequence = _build_h_target_sequence(cfg.seed, train_rounds, per_h_count)
+
+    if cfg.resume_from:
+        log.info("Resuming policy/optimizer/RNG/schedule state from %s", cfg.resume_from)
+        resume_payload = torch.load(cfg.resume_from, map_location="cpu", weights_only=False)
+        if resume_payload["generator_checkpoint_sha256"] != loaded.checkpoint_sha256:
+            raise ValueError(
+                f"resume_from={cfg.resume_from!r} was trained against generator "
+                f"sha256={resume_payload['generator_checkpoint_sha256']!r}, but this "
+                f"run loaded sha256={loaded.checkpoint_sha256!r} -- refusing to "
+                f"resume a policy against a different generator identity."
+            )
+        policy.load_state_dict(resume_payload["policy_state_dict"])
+        optimizer.load_state_dict(resume_payload["optimizer_state_dict"])
+        torch.set_rng_state(resume_payload["rng_state"])
+        random.setstate(resume_payload["python_rng_state"])
+        group_count = resume_payload["group_count"]
+        optimizer_step_count = resume_payload["optimizer_step_count"]
+        attempt_counter = resume_payload["attempt_counter"]
+        target_sequence = resume_payload["target_sequence"]
+        log.info(
+            "Resumed at group_count=%d optimizer_step_count=%d (attempt_counter=%d) of %d groups target",
+            group_count, optimizer_step_count, attempt_counter, len(target_sequence),
+        )
+        if len(target_sequence) != num_groups_target:
+            raise ValueError(
+                f"Resumed target_sequence has length {len(target_sequence)}, but "
+                f"num_groups_target={num_groups_target} -- the group target must stay "
+                f"fixed across a resumed run."
+            )
+
+    num_flow_steps = loaded.model.num_flow_steps
+    jsonl_path = os.path.join(output_dir, "diagnostics", "steps.jsonl")
+
+    if group_count == 0 and optimizer_step_count == 0:
+        _save_adaptive_checkpoint_two_pass(output_dir, "step0", policy, optimizer, target_sequence, group_count, 0, attempt_counter, loaded, cfg)
+        if eval_steps is not None and 0 in eval_steps:
+            for H in train_rounds:
+                seeds = [_resolve_validation_base_seed(H, VALIDATION_FULL_BASE_SEED) + i for i in range(eval_steps_n_samples)]
+                _run_validation_sweep(
+                    model, tokenizer, policy, H, W, seeds, special_ids, policy_version=0, output_dir=output_dir,
+                    tag="step0", pool=pool, num_flow_steps=num_flow_steps,
+                    use_extended_scalars=use_extended_scalars, embedding_enabled=embedding_enabled,
+                )
+
+    recent_rows: list = []
+    consecutive_skips = 0
+
+    while group_count < num_groups_target:
+        H = int(target_sequence[group_count])
+        attempt_counter += 1
+        policy_version = attempt_counter
+
+        t_group_start = time.time()
+        try:
+            groups = []
+            all_episodes = []
+            all_reward_results = []
+            for group_index in range(cfg.grpo.groups_per_update):
+                seed_pairs = derive_group_seeds(cfg.seed, attempt_counter, group_index, H, cfg.grpo.group_size)
+
+                if pool is not None:
+                    policy_state_dict_cpu = {k: v.detach().cpu() for k, v in policy.state_dict().items()}
+                    episodes = pool.run_group(policy_state_dict_cpu, H, seed_pairs, policy_version=policy_version)
+                else:
+                    episodes = []
+                    for gen_seed, mask_seed in seed_pairs:
+                        def action_fn(scalars, token_embeds, b, h_eff, A, r, n, rng, eligible_positions=None, _policy=policy):
+                            return _policy.sample_adaptive_action(
+                                scalars, token_embeds, b, h_eff, A, r, n, rng, eligible_positions=eligible_positions,
+                            )
+
+                        episode = run_local_adaptive_episode(
+                            model, H=H, W=W, action_fn=action_fn,
+                            num_flow_steps=loaded.model.num_flow_steps,
+                            time_schedule=cfg.generator.time_schedule,
+                            device=device, generator_seed=gen_seed, mask_seed=mask_seed,
+                            decode_fn=lambda ids: tokenizer.decode(ids, skip_special_tokens=True),
+                            policy_version=policy_version,
+                            use_extended_scalars=use_extended_scalars, embedding_enabled=embedding_enabled,
+                        )
+                        episodes.append(episode)
+
+                group = []
+                for episode in episodes:
+                    reward_result = reward_fn(episode, episode.decoded_text)
+                    group.append(AdaptiveGroupSample(episode=episode, reward=reward_result["reward"]))
+                    all_episodes.append(episode)
+                    all_reward_results.append(reward_result)
+                groups.append(group)
+
+            stats = adaptive_grpo_two_pass_update(
+                policy, optimizer, groups,
+                clip_eps=cfg.grpo.clip_eps, max_grad_norm=cfg.grpo.max_grad_norm, eps_a=cfg.grpo.eps_a,
+                epochs=epochs,
+            )
+        except Exception as exc:  # noqa: BLE001 -- save a diagnostic dump before this training run dies
+            diag_path = _dump_diagnostics(
+                output_dir, f"exception_attempt{attempt_counter}",
+                {"attempt_counter": attempt_counter, "group_count": group_count, "H": H, "error": repr(exc)},
+            )
+            log.error("Exception during attempt=%d (group_count=%d, H=%d): %s. Diagnostics saved to %s", attempt_counter, group_count, H, exc, diag_path)
+            raise
+
+        group_wall_sec = time.time() - t_group_start
+
+        if stats.get("skipped"):
+            consecutive_skips += 1
+            log.warning(
+                "Group skipped (attempt=%d, group_count=%d, H=%d, reason=%s); policy/optimizer rolled back "
+                "to pre-group state by adaptive_grpo_two_pass_update, retrying same group with fresh seeds "
+                "(consecutive_skips=%d)",
+                attempt_counter, group_count, H, stats.get("reason"), consecutive_skips,
+            )
+            if consecutive_skips >= MAX_CONSECUTIVE_SKIPS:
+                diag_path = _dump_diagnostics(
+                    output_dir, f"persistent_skip_attempt{attempt_counter}",
+                    {
+                        "attempt_counter": attempt_counter, "group_count": group_count, "H": H,
+                        "consecutive_skips": consecutive_skips, "last_stats": stats,
+                        "last_rewards": [r.reward for g in groups for r in g],
+                        "last_decoded_texts": [ep.decoded_text for ep in all_episodes],
+                    },
+                )
+                raise RuntimeError(
+                    f"{consecutive_skips} consecutive skipped groups (H={H}) -- this indicates a "
+                    f"persistent problem, not transient bad luck. Diagnostics saved to {diag_path}."
+                )
+            continue  # same group_count (same H), next attempt gets fresh seeds; neither counter advances
+
+        consecutive_skips = 0
+        group_count += 1
+
+        for epoch_stat in stats["epochs"]:
+            optimizer_step_count += 1
+            row = _ppo2_step_diagnostics(
+                H, all_episodes, all_reward_results, epoch_stat, group_count, optimizer_step_count,
+                attempt_counter, epoch_stat["epoch"], group_wall_sec, special_ids,
+            )
+            _append_jsonl(jsonl_path, row)
+            recent_rows.append(row)
+            if len(recent_rows) >= diagnostics_every:
+                _flush_ppo2_diagnostics(recent_rows)
+                recent_rows = []
+
+            if eval_steps is not None:
+                if optimizer_step_count in eval_steps or optimizer_step_count == num_updates:
+                    _save_adaptive_checkpoint_two_pass(
+                        output_dir, f"step{optimizer_step_count}", policy, optimizer, target_sequence,
+                        group_count, optimizer_step_count, attempt_counter, loaded, cfg,
+                    )
+                if optimizer_step_count in eval_steps:
+                    for H_eval in train_rounds:
+                        seeds = [_resolve_validation_base_seed(H_eval, VALIDATION_FULL_BASE_SEED) + i for i in range(eval_steps_n_samples)]
+                        _run_validation_sweep(
+                            model, tokenizer, policy, H_eval, W, seeds, special_ids,
+                            policy_version=policy_version, output_dir=output_dir, tag=f"step{optimizer_step_count}",
+                            pool=pool, num_flow_steps=num_flow_steps,
+                            use_extended_scalars=use_extended_scalars, embedding_enabled=embedding_enabled,
+                        )
+
+    if recent_rows:
+        _flush_ppo2_diagnostics(recent_rows)
+    log.info(
+        "P14g two-pass training complete: %d successful groups (target %d), %d optimizer steps (target %d), "
+        "%d total attempts, trainable_params=%d",
+        group_count, num_groups_target, optimizer_step_count, num_updates, attempt_counter, num_trainable,
     )
 
 

@@ -64,8 +64,10 @@ def _worker_loop(
             policy.load_state_dict(policy_state_dict)
 
             if rollout_mode == "local_adaptive":
-                def action_fn(scalars, token_embeds, b, h_eff, A, r, n, rng, _policy=policy):
-                    return _policy.sample_adaptive_action(scalars, token_embeds, b, h_eff, A, r, n, rng)
+                def action_fn(scalars, token_embeds, b, h_eff, A, r, n, rng, eligible_positions=None, _policy=policy):
+                    return _policy.sample_adaptive_action(
+                        scalars, token_embeds, b, h_eff, A, r, n, rng, eligible_positions=eligible_positions,
+                    )
 
                 episode = run_local_adaptive_episode(
                     model, H=budget_or_H, W=window, action_fn=action_fn,

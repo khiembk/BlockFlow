@@ -186,8 +186,10 @@ def _run_local(model, tokenizer, seed: int, H: int, W: int) -> dict:
 
 
 def _make_adaptive_action_fn(policy: BudgetMaskPolicy):
-    def action_fn(scalars, token_embeds, b, H, A, r, n, rng):
-        return policy.sample_adaptive_action(scalars, token_embeds, b, H, A, r, n, rng)
+    def action_fn(scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=None):
+        return policy.sample_adaptive_action(
+            scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=eligible_positions,
+        )
 
     return action_fn
 
@@ -222,14 +224,16 @@ def _make_intervention_action_fn(policy: BudgetMaskPolicy, intervention: str, se
     intervention_rng = torch.Generator(device="cpu")
     intervention_rng.manual_seed(seed + 5_000_000)  # disjoint from generator_seed, mask_seed(+3e6)
 
-    def action_fn(scalars, token_embeds, b, H, A, r, n, rng):
+    def action_fn(scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=None):
         if intervention == "zero":
             token_embeds = torch.zeros_like(token_embeds)
         elif intervention == "permuted":
             perm = torch.randperm(n, generator=intervention_rng)
             token_embeds = token_embeds[perm]
 
-        mask, logprob = policy.sample_adaptive_action(scalars, token_embeds, b, H, A, r, n, rng)
+        mask, logprob = policy.sample_adaptive_action(
+            scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=eligible_positions,
+        )
 
         if intervention == "random_position":
             m = int(mask.sum().item())
@@ -397,15 +401,26 @@ def main() -> None:
         # fail loudly (shape mismatch) on any 15-feature P14f checkpoint.
         feature_schema = payload.get("feature_schema", {})
         num_scalar_features = feature_schema.get("num_scalar_features", 12)
+        # P14g: `architecture` and the transformer-only kwargs come from the
+        # checkpoint's own `feature_schema` first (set by
+        # `_save_adaptive_checkpoint_two_pass`), falling back to
+        # `resolved_config.policy` for older checkpoints that predate
+        # `feature_schema` carrying this field, and finally to "mlp" --
+        # every pre-P14g checkpoint loads exactly as before.
+        architecture = feature_schema.get("architecture", policy_cfg.get("architecture", "mlp"))
         # Policy stays on CPU -- rollout observations are CPU tensors by
         # design (see `train_grpo_setflow_budget.py`'s identical choice).
         policy = BudgetMaskPolicy(
             token_embed_dim=token_embed_dim,
             num_scalar_features=num_scalar_features,
-            hidden_dim=policy_cfg.get("hidden_dim", 128),
+            hidden_dim=feature_schema.get("hidden_dim", policy_cfg.get("hidden_dim", 128)),
             dropout=0.0,
             use_budget_prior=policy_cfg.get("use_budget_prior", True),
             residual_blocks=int(policy_cfg.get("residual_blocks", 0)),
+            architecture=architecture,
+            transformer_blocks=int(feature_schema.get("transformer_blocks", policy_cfg.get("transformer_blocks", 2))),
+            transformer_heads=int(feature_schema.get("transformer_heads", policy_cfg.get("transformer_heads", 4))),
+            transformer_ffn_dim=int(feature_schema.get("transformer_ffn_dim", policy_cfg.get("transformer_ffn_dim", 512))),
         )
         policy.load_state_dict(payload["policy_state_dict"])
         policy.eval()
