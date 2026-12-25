@@ -1,0 +1,78 @@
+# P14g: MLP arm -- P14f's residual-MLP controller (width 218, two residual
+# blocks, embedding off, 15-scalar extended observation) trained under the
+# NEW atomic two-pass clipped-PPO update (grpo.two_pass_ppo: true,
+# grpo.epochs: 2) instead of P14f's single-pass update, so clipping can
+# actually bind on a real post-step ratio. `grpo.num_updates` now means
+# TOTAL OPTIMIZER STEPS (1000 = 500 successful groups x 2 passes), not
+# groups -- see scripts/rl/train_grpo_setflow_budget.py::
+# _run_local_adaptive_two_pass_training_loop and docs/p14g_mlp_vs_transformer.md.
+# Compare against grpo_lm1b_p14g_transformer.yaml (identical in every
+# respect except policy.architecture/transformer_*/hidden_dim).
+
+run_name: mlp
+seed: 1234
+output_dir: ${cwd:}/outputs/p14g/${run_name}
+resume_from: null
+
+generator:
+  checkpoint_path: /home.na1/ad.wsu.edu/khiem.tran/pvt/checkpoints/BlockFlow/setflow_p11_lm1b_packed_150m_ep9-ba130000-rank0.pt
+  config_path: null
+  expected_batch: 130000
+  num_flow_steps: 16
+  time_schedule: uniform_physical
+  token_decode: argmax
+  frozen: true
+  num_gpus: 1
+  num_workers: 2
+
+budget:
+  constraint: at_most
+  train_rounds: [85]
+  test_rounds_seen: [85]
+
+policy:
+  rollout_mode: local_adaptive
+  window: 16
+  mask_distribution: feasible_bernoulli
+  architecture: mlp
+  hidden_dim: 218
+  residual_blocks: 2
+  num_layers: 1  # reserved, unused by the MLP architecture
+  num_heads: 4   # reserved, unused by the MLP architecture
+  dropout: 0.0
+  use_budget_prior: true
+  use_extended_scalars: true   # 15 scalars (12 legacy + 3 early-confidence at calls 4/8/12; the 12 already include call-16's top1_prob)
+  embedding_enabled: false     # candidate embeddings off for both P14g arms
+
+reward:
+  mode: lm1b_quality_entropy_floor
+  scorer_model: gpt2
+  h_floor: 0.85
+  lambda_h: 8.0
+  lambda_rep4: 6.0
+  cost_penalty: 0.0
+
+grpo:
+  num_updates: 1000       # TOTAL OPTIMIZER STEPS (two_pass_ppo semantics) -- 500 groups x 2 passes
+  group_size: 8
+  groups_per_update: 1
+  epochs: 2               # passes per group -- pass 1 ratio~=1 (cannot clip), pass 2 can actually clip
+  two_pass_ppo: true      # opt into _run_local_adaptive_two_pass_training_loop; legacy path untouched when false/absent
+  policy_lr: 3.0e-5
+  clip_eps: 0.2
+  max_grad_norm: 1.0
+  eps_a: 1.0e-4
+
+logging:
+  log_every: 10
+  save_every: 50     # fallback cadence, superseded by eval_steps below
+  eval_every: 100    # fallback cadence, superseded by eval_steps below
+  eval_steps: [0, 50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000]
+  eval_steps_n_samples: 150
+  diagnostics_every: 10   # summarize steps.jsonl every N successful optimizer steps
+
+hydra:
+  run:
+    dir: ${output_dir}
+  job:
+    chdir: true

@@ -43,8 +43,10 @@ def load_policy(token_embed_dim):
 
 
 def run_serial(model, policy, seed):
-    def action_fn(scalars, token_embeds, b, h_eff, A, r, n, rng, _policy=policy):
-        return _policy.sample_adaptive_action(scalars, token_embeds, b, h_eff, A, r, n, rng)
+    def action_fn(scalars, token_embeds, b, h_eff, A, r, n, rng, eligible_positions=None, _policy=policy):
+        return _policy.sample_adaptive_action(
+            scalars, token_embeds, b, h_eff, A, r, n, rng, eligible_positions=eligible_positions,
+        )
 
     return run_local_adaptive_episode(
         model, H=H, W=W, action_fn=action_fn, num_flow_steps=model.num_flow_steps,

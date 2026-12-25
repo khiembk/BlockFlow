@@ -266,8 +266,10 @@ def main():
 
     stats = new_stats()
 
-    def action_fn(scalars, token_embeds, b, H_, A, r, n, rng):
-        return policy.sample_adaptive_action(scalars, token_embeds, b, H_, A, r, n, rng)
+    def action_fn(scalars, token_embeds, b, H_, A, r, n, rng, eligible_positions=None):
+        return policy.sample_adaptive_action(
+            scalars, token_embeds, b, H_, A, r, n, rng, eligible_positions=eligible_positions,
+        )
 
     for i in range(N_EPISODES):
         seed = BASE_SEED + i

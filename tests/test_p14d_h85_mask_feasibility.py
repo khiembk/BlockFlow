@@ -30,8 +30,10 @@ def test_h85_runs_on_a_canvas_too_small_for_h_without_crashing():
     token_embed_dim = model.backbone.vocab_embed.embedding.shape[-1]
     policy = _make_policy(token_embed_dim)
 
-    def action_fn(scalars, token_embeds, b, H, A, r, n, rng):
-        return policy.sample_adaptive_action(scalars, token_embeds, b, H, A, r, n, rng)
+    def action_fn(scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=None):
+        return policy.sample_adaptive_action(
+            scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=eligible_positions,
+        )
 
     trace = run_local_adaptive_episode(
         model, H=85, W=4, action_fn=action_fn, num_flow_steps=model.num_flow_steps,
@@ -79,8 +81,10 @@ def test_overriding_h_norm_is_still_supported_for_a_future_fresh_model():
     token_embed_dim = model.backbone.vocab_embed.embedding.shape[-1]
     policy = _make_policy(token_embed_dim)
 
-    def action_fn(scalars, token_embeds, b, H, A, r, n, rng):
-        return policy.sample_adaptive_action(scalars, token_embeds, b, H, A, r, n, rng)
+    def action_fn(scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=None):
+        return policy.sample_adaptive_action(
+            scalars, token_embeds, b, H, A, r, n, rng, eligible_positions=eligible_positions,
+        )
 
     trace = run_local_adaptive_episode(
         model, H=10, W=4, action_fn=action_fn, num_flow_steps=model.num_flow_steps,
