@@ -143,16 +143,23 @@ N=150) does not reliably surface.
 ## 4. Discretionary acceptance-rate-by-category
 
 P14f methodology reused as-is (top-100-by-frequency vs. other candidate tokens,
-discretionary rounds only). **Only one data point is available at the time of writing**
-(mlp step 600); the remaining probes (mlp step 800/1000, transformer step 600/800/1000)
-were still running when this report was written — see "Incomplete work."
+discretionary rounds only). **mlp's probes are complete at all three tracked steps;
+transformer's (600/800/1000) were still running when this report was last updated** —
+see "Incomplete work."
 
 | Step | Arm | top100 rate | other rate | **ratio** |
 |---|---|---|---|---|
 | 600 | mlp | 0.206 (2841/13759) | 0.149 (2160/14540) | **1.39×** |
+| 800 | mlp | 0.243 (3035/12465) | 0.137 (1975/14461) | **1.78×** |
+| 1000 | mlp | 0.197 (2995/15205) | 0.111 (1980/17906) | **1.78×** |
 
-A single data point cannot establish a trend; this is reported for completeness and will
-be extended once the remaining probes finish.
+mlp's common-token preference ratio climbs from 1.39× to 1.78× between step 600 and 800,
+then plateaus at 1.78× through step 1000 — a real, sustained elevated preference for
+frequent candidate tokens, emerging over the same window its entropy and TTR are
+declining (Sec. 3). This is consistent with common-token preference contributing to the
+diversity decline, though a single arm's acceptance-rate trend cannot by itself establish
+causation, and no transformer data exists yet to compare against (the whole point of
+this probe in P14f-style analysis is the *cross-arm* comparison, pending below).
 
 ## 5. Incomplete work (explicit, per the original task's own requirement)
 
