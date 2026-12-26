@@ -421,6 +421,48 @@ def _build_h_target_sequence(seed: int, h_values: list, per_h_count: int) -> lis
     return sequence
 
 
+def _extend_h_target_sequence(old_sequence: list, seed: int, h_values: list, new_total_count: int) -> list:
+    """P14g: extends an already-resumed `target_sequence` to a LARGER total
+    group count (e.g. continuing a completed 1000-optimizer-step run to
+    2000), without ever retroactively changing which `H` was assigned to a
+    group that has already run. The already-consumed prefix (`old_sequence`,
+    verbatim) is kept byte-for-byte; only a freshly-shuffled SUFFIX is
+    appended, sized so the full extended sequence still has exactly
+    `new_total_count // len(h_values)` occurrences of every `H` value
+    overall. Raises if `old_sequence` already exceeds that per-H budget for
+    any value (would mean the requested `new_total_count` is smaller than
+    what's already been run, or a train_rounds change — not a valid pure
+    extension)."""
+    if not old_sequence:
+        raise ValueError("_extend_h_target_sequence requires a nonempty old_sequence")
+    per_h_count, remainder = divmod(new_total_count, len(h_values))
+    if remainder != 0:
+        raise ValueError(
+            f"new_total_count={new_total_count} does not split evenly across "
+            f"{len(h_values)} H values in train_rounds={h_values}."
+        )
+    old_counts = {h: 0 for h in h_values}
+    for h in old_sequence:
+        if h not in old_counts:
+            raise ValueError(f"old_sequence contains H={h}, not in current train_rounds={h_values}")
+        old_counts[h] += 1
+    suffix = []
+    for h in h_values:
+        need = per_h_count - old_counts[h]
+        if need < 0:
+            raise ValueError(
+                f"old_sequence already has {old_counts[h]} occurrences of H={h}, "
+                f"exceeding the new per-H budget of {per_h_count} -- "
+                f"new_total_count={new_total_count} is not a valid extension."
+            )
+        suffix.extend([h] * need)
+    # A seed distinct from `_build_h_target_sequence`'s own `random.Random(seed)`
+    # call (which only ever shuffles a FRESH, non-resumed sequence) -- this
+    # shuffles only the NEW suffix, so it must never collide with that stream.
+    random.Random(repr((seed, "extend", new_total_count))).shuffle(suffix)
+    return list(old_sequence) + suffix
+
+
 def _dump_diagnostics(output_dir: str, tag: str, payload: dict) -> str:
     diag_dir = os.path.join(output_dir, "diagnostics")
     os.makedirs(diag_dir, exist_ok=True)
@@ -1112,16 +1154,28 @@ def _run_local_adaptive_two_pass_training_loop(cfg, policy, optimizer, pool, mod
         optimizer_step_count = resume_payload["optimizer_step_count"]
         attempt_counter = resume_payload["attempt_counter"]
         target_sequence = resume_payload["target_sequence"]
+        if len(target_sequence) < num_groups_target:
+            # Deliberately EXTENDING a completed (or in-progress) run past its
+            # original target (e.g. continuing 1000 optimizer steps to 2000).
+            # The already-consumed prefix is preserved byte-for-byte -- only a
+            # freshly-shuffled suffix is appended -- so no group that already
+            # ran is retroactively reassigned a different H.
+            log.info(
+                "Extending resumed target_sequence from %d to %d groups (group_count=%d "
+                "already consumed) -- training beyond the original target.",
+                len(target_sequence), num_groups_target, group_count,
+            )
+            target_sequence = _extend_h_target_sequence(target_sequence, cfg.seed, train_rounds, num_groups_target)
+        elif len(target_sequence) > num_groups_target:
+            raise ValueError(
+                f"Resumed target_sequence has length {len(target_sequence)}, but "
+                f"num_groups_target={num_groups_target} is SMALLER -- refusing to "
+                f"silently truncate a longer target down to a shorter one."
+            )
         log.info(
             "Resumed at group_count=%d optimizer_step_count=%d (attempt_counter=%d) of %d groups target",
             group_count, optimizer_step_count, attempt_counter, len(target_sequence),
         )
-        if len(target_sequence) != num_groups_target:
-            raise ValueError(
-                f"Resumed target_sequence has length {len(target_sequence)}, but "
-                f"num_groups_target={num_groups_target} -- the group target must stay "
-                f"fixed across a resumed run."
-            )
 
     num_flow_steps = loaded.model.num_flow_steps
     jsonl_path = os.path.join(output_dir, "diagnostics", "steps.jsonl")
