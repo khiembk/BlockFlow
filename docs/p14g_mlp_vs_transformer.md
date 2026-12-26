@@ -169,13 +169,28 @@ single coincidental correlation.
 
 ## 5. Incomplete work (explicit, per the original task's own requirement)
 
-Running in the background at the time of writing, to be added as a follow-up commit:
+**N=1000 final eval at step 1000** (FLM PPL, entropy, MAUVE with 5-subset reference
+variation, N=1000 reference per subset) — the standard "final checkpoint" N=1000
+comparison used elsewhere in this project (e.g.
+`sample_text/ba130000_best_checkpoint_1000samples.md`).
 
-1. **N=1000 final eval at step 1000** for both arms (FLM PPL, entropy, MAUVE with
-   reference-subset variation) — the standard "final checkpoint" N=1000 comparison used
-   elsewhere in this project (e.g. `sample_text/ba130000_best_checkpoint_1000samples.md`).
-   This is the only piece remaining; everything else in this report (full N=150 trajectory,
-   both arms' acceptance-rate-by-category at all three tracked steps) is final.
+| Arm | FLM PPL | mean NLL | entropy (nats) | diversity ratio | rep-4gram frac | MAUVE (mean ± std, n=5 subsets) |
+|---|---|---|---|---|---|---|
+| mlp | 61.98 | 4.127 | 4.006 | 0.835 | 0.0063 | **0.644 ± 0.052** |
+| transformer | pending | pending | pending | pending | pending | pending |
+
+mlp's reference real-text diagnostics at this same N=1000 scale: entropy 4.333 nats,
+ratio 0.902, rep-4gram 0.0013 — i.e. mlp's step-1000 generations are measurably less
+diverse than real text on both entropy and 4-gram repetition, consistent with the
+N=150 trajectory's corpus-level narrowing (Sec. 3) and the acceptance-rate-by-category
+finding (Sec. 4). mlp's MAUVE at N=1000 (0.644 ± 0.052 across 5 independently-seeded
+reference subsets) is far more stable than any single N=150 MAUVE point in Sec. 3 — this
+is the reference-sample-size noise effect the original task asked to watch for, now
+resolved at the scale that actually estimates it reliably.
+
+**Transformer's N=1000 eval is still generating** (long-running: N=1000 adaptive-budget
+generation at H=85 takes several hours per arm on a shared A40). This table will be
+completed and Sec. 6's conclusion updated from provisional to final once it lands.
 
 ## 6. Conclusion (provisional, pending the N=1000 eval in Sec. 5)
 
