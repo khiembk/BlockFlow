@@ -279,9 +279,46 @@ reach a similar entropy/TTR/rep-4gram endpoint given enough optimizer steps; tra
 simply takes roughly twice as many steps to get there. Whether this generalizes beyond a
 single seed per arm, and whether it would keep worsening past step 2000 or plateau, is
 unknown — this addendum reports exactly as far as the extended run was taken, nothing
-further is implied. N=1000 low-noise confirmation at step 2000, matching Sec. 5's protocol
-for step 1000, is reported separately once it completes (see "Incomplete work" note below
-if still pending at the time this doc is read).
+further is implied.
+
+### N=1000 low-noise confirmation at step 2000
+
+Same protocol as Sec. 5 (5-subset reference variation, N=1000 reference per subset,
+`outputs/p14g/mauve/reference_subsets_n1000.json`):
+
+| Checkpoint | FLM PPL↓ | mean NLL | entropy (nats) | diversity ratio | rep-4gram frac | MAUVE (mean ± std, n=5) |
+|---|---|---|---|---|---|---|
+| transformer step1000 | 99.48 | 4.600 | 4.172 | 0.869 | 0.0021 | 0.716 ± 0.048 |
+| transformer step2000 | **74.91** | 4.316 | 4.051 | 0.845 | 0.0028 | **0.569 ± 0.051** |
+| mlp step1000 (reference) | 61.98 | 4.127 | 4.006 | 0.835 | 0.0063 | 0.644 ± 0.052 |
+| real text | — | — | 4.333 | 0.902 | 0.0013 | — |
+
+**MAUVE drops from 0.716 to 0.569 between step 1000 and step 2000 — roughly a 3-standard-
+deviation decline, not noise.** This is the decisive confirmation the N=150 trajectory
+could only gesture at: by step 2000, transformer's MAUVE is not just "caught up" to mlp's
+failure mode, it has **overshot past it** (0.569 vs. mlp's own final 0.644) — transformer
+at 2000 steps is now the single worst-MAUVE checkpoint in this entire report. At the same
+time, transformer at step 2000 still beats mlp's step-1000 values on entropy (4.051 vs.
+4.006), diversity ratio (0.845 vs. 0.835), and rep-4gram fraction (0.0028 vs. 0.0063), and
+has not yet caught mlp's FLM PPL (74.9 vs. 62.0) despite double the optimizer steps. So
+this is not simply "transformer becomes mlp" — the two controllers are tracing different
+paths through the same perplexity/diversity trade-off space, and MAUVE (the metric that
+most directly captures distributional match to real text) is the one on which transformer
+degrades fastest and furthest once the delayed collapse begins.
+
+**Methodology note on the sharded N=1000 generation**: to avoid the ~10-hour single-process
+wall-clock the step-1000 N=1000 evals took, this run was sharded 8-way (4 processes per
+GPU, disjoint contiguous seed ranges reproducing an identical result to one unsharded run)
+instead of relying on the training-time `ParallelRolloutPool`. GPU utilization during
+unsharded eval generation is only ~1-3% (the workload is a sequential loop of batch-size-1
+calls, CPU/Python-bound rather than GPU-bound), so sharding looked like a promising fix.
+In practice it only achieved **~2x** real speedup (~4.5 hours end-to-end vs. ~10 hours), not
+close to 8x, because each of the 8 processes defaulted to ~146 PyTorch CPU threads with no
+per-process cap, oversubscribing the host's 48 cores roughly 24-fold — most of the
+"parallelism" was 8 processes time-sharing the same cores, not running independently.
+Capping per-process threads (e.g. `torch.set_num_threads(N)` or `OMP_NUM_THREADS`/
+`MKL_NUM_THREADS` sized to `cores / num_shards`) before relaunching this kind of sharded
+CPU-bound eval would likely recover most of the remaining speedup.
 
 ## Artifacts
 
@@ -292,7 +329,10 @@ if still pending at the time this doc is read).
 - Raw per-checkpoint eval records: `outputs/p14g/{mlp,transformer}/eval/step{N}_H85.json`
 - N=1000 final eval: `outputs/p14g/{mlp,transformer}/eval/step1000_H85_n1000.json`,
   `outputs/p14g/metrics/{mlp,transformer}_step1000_n1000_flmppl.json`,
-  `outputs/p14g/mauve/{mlp,transformer}_step1000_n1000_summary.json`
+  `outputs/p14g/mauve/{mlp,transformer}_step1000_n1000_summary.json`.
+  `transformer` additionally has an N=1000 eval at `step2000_H85_n1000.json`
+  (Sec. 7), generated via 8-way seed-sharding (see
+  `outputs/p14g/transformer/eval/step2000_H85_n1000_shard{0..7}.json`).
 - Per-optimizer-step training diagnostics: `outputs/p14g/{mlp,transformer}/diagnostics/steps.jsonl`
 - GenPPL/MAUVE outputs: `outputs/p14g/metrics/`, `outputs/p14g/mauve/`
 - Launch provenance: `outputs/p14g/LAUNCH_PROVENANCE.md`
