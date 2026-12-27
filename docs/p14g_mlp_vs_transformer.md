@@ -233,14 +233,62 @@ optimizer steps each) are complete and this is the final comparison.** Subsequen
 report, at explicit user request, the `transformer` arm's training was continued past its
 original 1000-step target (resumed to a 2000-step target, via the newly-added
 `_extend_h_target_sequence` resume-extension mechanism) to probe whether more training
-narrows or widens the PPL/diversity trade-off found here; that is a separate, later
-follow-on and not part of this report's original two-run comparison.
+narrows or widens the PPL/diversity trade-off found here — **see Sec. 7: the trade-off
+does not hold up, it only takes longer to appear.**
+
+## 7. Addendum: transformer continued to 2000 steps (revises the headline finding above)
+
+Same config (lr=3e-5, group_size=8, epochs=2, W=16, H=85, reward unchanged), resumed from
+`policy_step1000.pt` to a new 2000-optimizer-step target via `_extend_h_target_sequence`
+(the already-consumed 500-group prefix preserved byte-for-byte, a freshly-shuffled suffix
+appended). **Completed cleanly: 1000/1000 successful groups, 2000/2000 optimizer steps,
+zero skips, zero retries** — identical clean-completion signature to the original run.
+
+| Step | FLM PPL↓ | MAUVE↑ | Entropy | TTR↑ | seq_rep_4↓ | NFE/Rounds |
+|---|---|---|---|---|---|---|
+| 1000 (orig. target) | 101.4 | 0.861±0.111 | 4.188 | 0.168 | 0.0011 | 1331/83.2 |
+| 1500 | 92.8 | 0.847±0.093 | 4.141 | 0.158 | 0.0036 | 1320/82.5 |
+| 1600 | 90.2 | 0.854±0.085 | 4.149 | 0.156 | 0.0039 | 1311/82.0 |
+| 1700 | 81.0 | 0.913±0.030 | 4.097 | 0.151 | 0.0066 | 1323/82.7 |
+| 1800 | 78.1 | 0.890±0.049 | 4.082 | 0.144 | 0.0029 | 1303/81.4 |
+| 1900 | 75.8 | 0.889±0.045 | 4.043 | 0.136 | 0.0077 | 1262/78.8 |
+| 2000 | **72.7** | 0.868±0.069 | **4.033** | **0.136** | **0.0081** | 1232/77.0 |
+
+**Transformer's resistance to the mlp-style trade-off in Secs. 3-6 was not architectural
+immunity — it was a roughly 700-1000-optimizer-step delay.** By step 2000, transformer's
+entropy (4.033) and TTR (0.136) have converged to essentially the same values mlp reached
+*by step 1000* (entropy 4.009, TTR 0.131), and transformer's rep-4gram fraction at step
+2000 (0.0081) is now higher than mlp's was at step 1000 (0.0030) — i.e. transformer at
+2000 steps shows *more* exact 4-gram repetition than mlp did at its own final checkpoint.
+FLM PPL falls the entire time (101→72.7), the same monotonic shape mlp showed, just phase-
+shifted later in training. MAUVE stays noisy with no clean trend (0.84-0.91 range across
+these 7 points), consistent with the N=150-scale noise already characterized in Sec. 3.
+
+This pattern was visible in the live per-step diagnostics before it showed up in the
+checkpoint evals: between optimizer steps ~1480 and ~1560, `early_finish_rate` collapsed
+from ~0.92 to ~0.03 and `forced_token_fraction` rose from ~0.001 to ~0.03 — the policy
+stopped finishing early and started running almost every episode out to the full H=85
+budget, well before the entropy/TTR decline became visible in the N=150 eval numbers.
+This is a useful leading indicator for future runs: watch `early_finish_rate` in
+`diagnostics/steps.jsonl`, not just the periodic eval metrics, to catch the onset of this
+failure mode earlier.
+
+**Revised conclusion**: the MLP-vs-Transformer architecture choice changes *when* this
+GRPO setup trades diversity for perplexity, not *whether* it does. Both controllers
+reach a similar entropy/TTR/rep-4gram endpoint given enough optimizer steps; transformer
+simply takes roughly twice as many steps to get there. Whether this generalizes beyond a
+single seed per arm, and whether it would keep worsening past step 2000 or plateau, is
+unknown — this addendum reports exactly as far as the extended run was taken, nothing
+further is implied. N=1000 low-noise confirmation at step 2000, matching Sec. 5's protocol
+for step 1000, is reported separately once it completes (see "Incomplete work" note below
+if still pending at the time this doc is read).
 
 ## Artifacts
 
 - Configs: `configs/rl/grpo_lm1b_p14g_mlp.yaml`, `configs/rl/grpo_lm1b_p14g_transformer.yaml`
 - Checkpoints: `outputs/p14g/{mlp,transformer}/policy_step{0,50,100,200,300,400,500,600,700,800,900,1000}.pt`,
-  matching `logging.eval_steps`.
+  matching `logging.eval_steps`. `transformer` additionally continued to
+  `policy_step{1100,...,2000}.pt` (Sec. 7).
 - Raw per-checkpoint eval records: `outputs/p14g/{mlp,transformer}/eval/step{N}_H85.json`
 - N=1000 final eval: `outputs/p14g/{mlp,transformer}/eval/step1000_H85_n1000.json`,
   `outputs/p14g/metrics/{mlp,transformer}_step1000_n1000_flmppl.json`,
