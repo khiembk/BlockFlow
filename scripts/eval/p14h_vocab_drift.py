@@ -55,16 +55,24 @@ def top100_mass(counts: Counter, total: int, top100_ids: set) -> float:
 
 
 def most_overrepresented(counts: Counter, total: int, ref_counts: Counter, ref_total: int, tokenizer, k=15):
+    """Ranks only tokens that DO appear in the real reference (ref_freq>0)
+    -- at N=1000 real samples (~127k tokens), most of the 30522-dim
+    vocabulary has zero real-reference count, which would otherwise make
+    "ratio=inf" an enormous, uninformative tied bucket dominated by
+    arbitrary rare/one-off tokens rather than genuinely over-used common
+    words."""
     ratios = []
     for tok, c in counts.items():
+        ref_c = ref_counts.get(tok, 0)
+        if ref_c == 0:
+            continue
         freq = c / total
-        ref_freq = ref_counts.get(tok, 0) / ref_total
-        ratio = freq / ref_freq if ref_freq > 0 else float("inf")
-        ratios.append((ratio, tok, freq, ref_freq))
+        ref_freq = ref_c / ref_total
+        ratios.append((freq / ref_freq, tok, freq, ref_freq))
     ratios.sort(key=lambda x: -x[0])
     return [
         {"token_id": tok, "token_str": tokenizer.convert_ids_to_tokens([tok])[0], "freq": freq,
-         "ref_freq": ref_freq, "ratio": ratio if ratio != float("inf") else None}
+         "ref_freq": ref_freq, "ratio": ratio}
         for ratio, tok, freq, ref_freq in ratios[:k]
     ]
 
