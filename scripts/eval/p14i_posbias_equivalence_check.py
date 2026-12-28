@@ -6,6 +6,11 @@ calibration needs it). Hard precondition before any bulk GPU dispatch: once
 this passes, production generation for Arms A/B dispatches the MLP
 architecture only (Transformer is proven redundant, not run), per the plan's
 compute-saving consequence of this exact proof.
+
+P14i Phase C reuses `check_pair` (already fully generic) unchanged to verify
+2 new arms (alpha=0.30, 0.50) via `--pairs`, without re-checking Arms A/B
+(whose checkpoints are unchanged, already verified in Phase A) -- `--alpha-b`
+is now optional so a Phase-C-only invocation can omit it entirely.
 """
 import argparse
 import json
@@ -106,11 +111,26 @@ def check_pair(mlp_ckpt, transformer_ckpt, device, model, token_embed_dim, tag, 
     return all_ok
 
 
+def _parse_pairs(pairs):
+    """Parses `"tag:alpha"` strings, e.g. `"c_alpha0.3:0.30"`."""
+    parsed = []
+    for item in pairs:
+        tag, alpha_str = item.split(":", 1)
+        parsed.append((tag, float(alpha_str)))
+    return parsed
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--alpha-b", type=float, required=True)
+    parser.add_argument("--alpha-b", type=float, default=None,
+                         help="legacy Phase A behavior: checks a_alpha0 + b_alpha<value>. "
+                              "Omit for a Phase-C-only invocation that must not re-check Arms A/B.")
+    parser.add_argument("--pairs", nargs="+", default=None,
+                         help="tag:alpha pairs to check generically, e.g. c_alpha0.3:0.30 d_alpha0.5:0.50")
     parser.add_argument("--out-dir", default="outputs/p14i/phase_a/verify")
     args = parser.parse_args()
+    if args.alpha_b is None and not args.pairs:
+        parser.error("at least one of --alpha-b or --pairs is required")
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     loaded = load_frozen_setflow_generator(
@@ -122,16 +142,21 @@ def main():
         p.requires_grad_(False)
     token_embed_dim = model.backbone.vocab_embed.embedding.shape[-1]
 
-    ok_a = check_pair(
-        "outputs/p14i/mlp/policy_posbias_a_alpha0.pt", "outputs/p14i/transformer/policy_posbias_a_alpha0.pt",
-        device, model, token_embed_dim, "a_alpha0", args.out_dir,
-    )
-    ok_b = check_pair(
-        f"outputs/p14i/mlp/policy_posbias_b_alpha{args.alpha_b}.pt",
-        f"outputs/p14i/transformer/policy_posbias_b_alpha{args.alpha_b}.pt",
-        device, model, token_embed_dim, f"b_alpha{args.alpha_b}", args.out_dir,
-    )
-    if not (ok_a and ok_b):
+    tags_to_check = []
+    if args.alpha_b is not None:
+        tags_to_check.append(("a_alpha0", 0.0))
+        tags_to_check.append((f"b_alpha{args.alpha_b}", args.alpha_b))
+    if args.pairs:
+        tags_to_check.extend(_parse_pairs(args.pairs))
+
+    all_ok = True
+    for tag, alpha in tags_to_check:
+        ok = check_pair(
+            f"outputs/p14i/mlp/policy_posbias_{tag}.pt", f"outputs/p14i/transformer/policy_posbias_{tag}.pt",
+            device, model, token_embed_dim, tag, args.out_dir,
+        )
+        all_ok = all_ok and ok
+    if not all_ok:
         raise SystemExit("POSITION-BIAS EQUIVALENCE CHECK FAILED")
     print("ALL EQUIVALENCE CHECKS PASSED")
 

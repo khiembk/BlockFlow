@@ -6,6 +6,11 @@ plan Part 2e). Copies P14g's exact hyperparameters, `use_budget_prior=False`,
 `position_bias_enabled=True`. Asserts zero-init heads and
 `position_bias == bias_init` before saving -- these checkpoints have never
 been trained, so this must hold by construction.
+
+P14i Phase C reuses `build_one` unchanged to add stronger arms (alpha=0.30,
+0.50) via `--extra-pairs`, without rebuilding/touching Arms A/B (which
+already exist on disk and must be reused, not regenerated) -- `--alpha-b` is
+now optional so a Phase-C-only invocation can omit it entirely.
 """
 import argparse
 import hashlib
@@ -85,21 +90,48 @@ def build_one(architecture: str, alpha: float, tag: str):
     return out_path
 
 
+def _parse_pairs(pairs):
+    """Parses `"tag:alpha"` strings, e.g. `"c_alpha0.3:0.30"`."""
+    parsed = []
+    for item in pairs:
+        tag, alpha_str = item.split(":", 1)
+        parsed.append((tag, float(alpha_str)))
+    return parsed
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--alpha-b", type=float, required=True, help="selected positive alpha for Arm B")
+    parser.add_argument("--alpha-b", type=float, default=None,
+                         help="legacy Phase A behavior: (re)builds a_alpha0 + b_alpha<value>. "
+                              "Omit for a Phase-C-only invocation that must not touch Arms A/B.")
+    parser.add_argument("--extra-pairs", nargs="+", default=None,
+                         help="tag:alpha pairs to build IN ADDITION, e.g. c_alpha0.3:0.30 d_alpha0.5:0.50")
     args = parser.parse_args()
+    if args.alpha_b is None and not args.extra_pairs:
+        parser.error("at least one of --alpha-b or --extra-pairs is required")
 
-    paths = {}
+    manifest_path = f"{OUT_DIR}/position_bias_checkpoints_manifest.json"
+    manifest = {}
+    if os.path.exists(manifest_path):
+        with open(manifest_path) as f:
+            manifest = json.load(f)
+
+    pairs_to_build = []
+    if args.alpha_b is not None:
+        pairs_to_build.append(("a_alpha0", 0.0))
+        pairs_to_build.append((f"b_alpha{args.alpha_b}", args.alpha_b))
+        manifest["alpha_b"] = args.alpha_b
+    if args.extra_pairs:
+        pairs_to_build.extend(_parse_pairs(args.extra_pairs))
+
     for architecture in ["mlp", "transformer"]:
-        paths[(architecture, "a_alpha0")] = build_one(architecture, 0.0, "a_alpha0")
-        paths[(architecture, f"b_alpha{args.alpha_b}")] = build_one(architecture, args.alpha_b, f"b_alpha{args.alpha_b}")
+        for tag, alpha in pairs_to_build:
+            path = build_one(architecture, alpha, tag)
+            manifest[f"{architecture}_{tag}"] = path
 
-    manifest = {f"{a}_{tag}": p for (a, tag), p in paths.items()}
-    manifest["alpha_b"] = args.alpha_b
-    with open(f"{OUT_DIR}/position_bias_checkpoints_manifest.json", "w") as f:
+    with open(manifest_path, "w") as f:
         json.dump(manifest, f, indent=2)
-    print(f"wrote {OUT_DIR}/position_bias_checkpoints_manifest.json")
+    print(f"wrote {manifest_path}")
 
 
 if __name__ == "__main__":

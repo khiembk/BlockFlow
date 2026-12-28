@@ -97,6 +97,24 @@ reads for `position_bias_enabled`/`position_bias_init_alpha`.
 
 ### 2c. 100,000-schedule CPU simulation + native reference + alpha selection
 
+> **Superseded by P14i Phase C** (`docs/p14i_c_position_bias.md`): the
+> "native reference" below was actually an instrumented replay of the
+> already-TRAINED `outputs/p14g/mlp/policy_step600.pt` adaptive policy, not
+> the generator's own `ranked_first_hitting_grid` planner (no `H`/`W` caps at
+> all) — so every schedule statistic that fed the alpha-selection decision
+> was measuring a trained policy against itself. Separately, the
+> `frontier_hit_rate` column below (`all(mask)`, full-window commitment) is
+> not the frontier-hit rate (`f in committed_positions`) — a different,
+> mislabeled metric. Both are fixed in Phase C with a true schedule-only
+> (no Euler solve) reimplementation of the native planner, verified 8/8
+> against the real generator. The corrected numbers select a different
+> alpha region (0.30/0.50, evaluated alongside the original 0.0/0.15) — see
+> Phase C for the corrected 100k-schedule tables and the resulting
+> text-quality comparison. **Arms A/B's own generation results (GenPPL,
+> MAUVE, diversity numbers in Part 3 of this doc) are unaffected and
+> unchanged** — only this schedule-diagnostic section and its
+> alpha-selection rationale were wrong.
+
 `scripts/eval/p14i_schedule_simulator.py`: pure-CPU, zero-GPU simulation of
 100,000 complete W=16/H=85 schedules per alpha, using the real `mandatory_prefix`
 and the real sampling law (diagnostic-only loosened calibration tolerance

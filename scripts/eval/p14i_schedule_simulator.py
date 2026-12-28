@@ -1,4 +1,4 @@
-"""P14i Phase A: 100,000-complete-schedule CPU simulation of the
+"""P14i Phase C: 100,000-complete-schedule CPU simulation of the
 position-bias policy, for `alpha in {0, 0.15, 0.30, 0.50}`, with NO GPU, no
 frozen generator, no embeddings -- only the real `U`/`E`/`r`/`A`/`b`
 bookkeeping (`src.rl.adaptive_window.mandatory_prefix`, imported unchanged)
@@ -11,12 +11,20 @@ for the ~8,000,000-round-evaluation performance this scale requires. This is
 valid because the residual network output is provably always exactly 0 at
 init (zero-initialized heads) -- the real frozen network would produce
 IDENTICAL logits to this simulation's `c + bias_init[d_i]`.
+
+Phase C fix: the frontier-hit metric previously counted `all(mask)` (full
+eligible-WINDOW commitment), not whether the frontier position `E[0]` itself
+was committed. Both metrics are now reported, under distinct names, via the
+shared definitions in `p14i_c_schedule_metrics.py` (same module used by
+`p14i_native_schedule_reference.py`). Also adds a hard completion assertion
+(every simulated schedule must finish within `H` rounds).
 """
 import json
 import math
 import os
 import random
 
+from scripts.eval.p14i_c_schedule_metrics import frontier_hit, full_window_commit_hit, offsets_from_frontier
 from src.rl.adaptive_window import mandatory_prefix
 from src.rl.budget_mask_policy import calibrate_intercept, clip_target_count
 
@@ -25,7 +33,7 @@ W = 16
 H = 85
 N_SCHEDULES = 100_000
 ALPHAS = [0.0, 0.15, 0.30, 0.50]
-OUT_PATH = "outputs/p14i/phase_a/simulation/schedule_simulation.json"
+OUT_PATH = "outputs/p14i/phase_c/simulation/schedule_simulation.json"
 
 
 def _stable_sigmoid(z: float) -> float:
@@ -102,31 +110,35 @@ def aggregate_metrics(all_schedules):
     total_rounds = 0
     commit_sizes = []
     frontier_hits = 0
+    full_window_hits = 0
     minimal_hits = 0
     total_rounds_for_hitrate = 0
     offsets = []
     for records in all_schedules:
+        assert len(records) <= H, f"schedule exceeded H={H} rounds: {len(records)} rounds"
         total_rounds += len(records)
         for E, r, mask in records:
             n = len(E)
             size = sum(mask)
             commit_sizes.append(size)
             total_rounds_for_hitrate += 1
-            if all(mask):
+            f = E[0]
+            committed_in_order = [E[i] for i, c in enumerate(mask) if c]
+            if frontier_hit(f, committed_in_order):
                 frontier_hits += 1
+            if full_window_commit_hit(mask):
+                full_window_hits += 1
             minimal_target = r if r > 0 else 1
             if size == minimal_target:
                 minimal_hits += 1
-            f = E[0]
-            for i, committed in enumerate(mask):
-                if committed:
-                    offsets.append(E[i] - f)
+            offsets.extend(offsets_from_frontier(f, committed_in_order))
     n_schedules = len(all_schedules)
     return {
         "n_schedules": n_schedules,
         "mean_rounds": total_rounds / n_schedules,
         "mean_commit_size": sum(commit_sizes) / len(commit_sizes),
-        "frontier_hit_rate_full_window": frontier_hits / total_rounds_for_hitrate,
+        "frontier_hit_rate": frontier_hits / total_rounds_for_hitrate,
+        "full_window_commit_hit_rate": full_window_hits / total_rounds_for_hitrate,
         "minimal_action_hit_rate": minimal_hits / total_rounds_for_hitrate,
         "mean_offset": sum(offsets) / len(offsets),
         "fraction_offset_ge8": sum(1 for o in offsets if o >= 8) / len(offsets),
