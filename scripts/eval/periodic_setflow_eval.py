@@ -21,6 +21,7 @@ silently treated as already covering the current run's targets.
 import argparse
 import hashlib
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -40,6 +41,40 @@ from scripts.eval.periodic_real_checkpoint_eval import (
 )
 
 del extract_batch_number  # re-exported only for callers that want it directly
+
+
+def pick_least_loaded_gpu(min_free_mib: int = 2048) -> int:
+    """This watcher runs concurrently with the OWT training job on the same
+    node, not a dedicated device -- hardcoding `cuda:0` means every scoring
+    subprocess OOMs the moment training's own footprint on GPU 0 grows
+    close to the device's full capacity (observed: 6.81 MiB free out of 79
+    GiB), even though another GPU on the same node may have several GiB
+    free at that exact moment. Re-queried fresh before EVERY metric
+    subprocess (not cached), since free memory on both devices drifts as
+    training progresses. `min_free_mib` is a soft floor purely for the
+    warning below -- the GPU with the most free memory is always returned,
+    even if it's below the floor (a best-effort choice beats hardcoding 0,
+    and the downstream OOM-backoff in compute_gen_ppl_flm.py is the actual
+    safety net)."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=30, check=True,
+        ).stdout
+        free_mib = [int(x.strip()) for x in out.strip().splitlines() if x.strip()]
+    except Exception:
+        return 0  # nvidia-smi unavailable -- fall back to the old hardcoded default
+    if not free_mib:
+        return 0
+    best_idx = max(range(len(free_mib)), key=lambda i: free_mib[i])
+    if free_mib[best_idx] < min_free_mib:
+        print(
+            f"[periodic_setflow_eval] WARNING: least-loaded GPU is cuda:{best_idx} "
+            f"with only {free_mib[best_idx]} MiB free (below the {min_free_mib} MiB "
+            f"soft floor) -- scoring may still OOM.",
+            flush=True,
+        )
+    return best_idx
 
 
 def resolve_run_config(config_path: Path) -> dict:
@@ -120,6 +155,7 @@ def evaluate_checkpoint(
     run_config = resolve_run_config(config_path)
 
     # --- Step 1: generate ONCE, reuse for every metric below. ---
+    scoring_gpu = pick_least_loaded_gpu()
     samples_path = eval_dir / "samples.json"
     gen_log = eval_dir / "generate.log"
     gen_cmd = [
@@ -134,6 +170,7 @@ def evaluate_checkpoint(
         "--planner", planner,
         "--num-workers", str(num_workers),
         "--time-schedule", time_schedule,
+        "--device", f"cuda:{scoring_gpu}",
     ]
     gen_rc, gen_log_tail = run_subprocess(gen_cmd, gen_log)
 
@@ -153,6 +190,7 @@ def evaluate_checkpoint(
         result["samples_metadata"] = json.loads(samples_path.read_text()).get("metadata")
 
     # --- Step 2: FLM-compatible GenPPL (primary, paper-comparison metric). ---
+    scoring_gpu = pick_least_loaded_gpu()
     ppl_path = eval_dir / "ppl.json"
     ppl_log = eval_dir / "gen_ppl.log"
     ppl_cmd = [
@@ -160,10 +198,18 @@ def evaluate_checkpoint(
         str(REPO_ROOT / "scripts" / "eval" / "compute_gen_ppl_flm.py"),
         "--samples-path", str(samples_path),
         "--output-path", str(ppl_path),
+        "--device", f"cuda:{scoring_gpu}",
         "--eval-model-name", "gpt2-large",
         "--source-tokenizer", run_config["source_tokenizer"],
         "--config-path", str(config_path),
         "--max-length", str(run_config["model_length"]),
+        # This watcher runs concurrently with training on the same GPU(s),
+        # not a dedicated device -- free memory at scoring time is tight and
+        # fluctuates with whatever the training step is doing. Score one
+        # sample at a time (plus the OOM-backoff in compute_gen_ppl_flm.py
+        # as a second line of defense) rather than the script's own
+        # batch-of-8 default, which OOM'd against the live OWT training job.
+        "--scoring-batch-size", "1",
     ]
     ppl_rc, ppl_log_tail = run_subprocess(ppl_cmd, ppl_log)
     result["ppl_path"] = str(ppl_path)
@@ -183,6 +229,7 @@ def evaluate_checkpoint(
     # padding at all, which trivially satisfies "use actual attention
     # masks for padding"'s intent of never letting padding contaminate the
     # loss, via the simpler mechanism of never padding in the first place).
+    scoring_gpu = pick_least_loaded_gpu()  # re-query: free memory drifts between subprocess calls
     clean_ppl_path = eval_dir / "ppl_clean.json"
     clean_ppl_log = eval_dir / "gen_ppl_clean.log"
     clean_ppl_cmd = [
@@ -191,6 +238,7 @@ def evaluate_checkpoint(
         "--samples-path", str(samples_path),
         "--output-path", str(clean_ppl_path),
         "--model-name", "gpt2-large",
+        "--device", f"cuda:{scoring_gpu}",
     ]
     clean_ppl_rc, clean_ppl_log_tail = run_subprocess(clean_ppl_cmd, clean_ppl_log)
     result["clean_ppl_path"] = str(clean_ppl_path)
@@ -235,6 +283,7 @@ def evaluate_checkpoint(
     # (`cfg.eval_dataset.dataset_path`) -- never an LM1B/legacy reference
     # for an OWT run or vice versa; validated by
     # robust_mauve_bootstrap.py's own reference-identity check regardless.
+    scoring_gpu = pick_least_loaded_gpu()  # re-query: free memory drifts between subprocess calls
     mauve_dir = mauve_reference_dir or (run_dir / "mauve")
     mauve_dir.mkdir(parents=True, exist_ok=True)
     mauve_label = f"ba{batch}"
@@ -249,7 +298,7 @@ def evaluate_checkpoint(
         "--tokenizer", run_config["source_tokenizer"],
         "--reference-size", str(num_samples),
         "--num-subsets", "5",
-        "--device-id", "0",
+        "--device-id", str(scoring_gpu),
     ]
     mauve_rc, mauve_log_tail = run_subprocess(mauve_cmd, mauve_log)
     result["mauve_log_tail"] = mauve_log_tail

@@ -167,6 +167,29 @@ def _score_batch(sample_chunk: torch.Tensor, eval_model, eos_token_id: int) -> t
     return weighted_nll_sum, valid_token_count
 
 
+def _score_batch_with_oom_backoff(sample_chunk: torch.Tensor, eval_model, eos_token_id: int) -> tuple:
+    """This scorer frequently shares a GPU with the OWT training job (the
+    periodic eval watcher runs concurrently with training, not on a
+    dedicated device), so free memory at scoring time can be very tight and
+    fluctuates with whatever the training step is currently doing -- a
+    `scoring_batch_size` that fit a moment ago can OOM now. On
+    `torch.OutOfMemoryError`, empty the cache and retry with the chunk split
+    in half, down to a single sample; a single-sample OOM is a genuine
+    "no memory at all" condition and is allowed to propagate rather than
+    being silently swallowed."""
+    try:
+        return _score_batch(sample_chunk, eval_model, eos_token_id)
+    except torch.cuda.OutOfMemoryError:
+        if sample_chunk.shape[0] <= 1:
+            raise
+        torch.cuda.empty_cache()
+        mid = sample_chunk.shape[0] // 2
+        nll_a, count_a = _score_batch_with_oom_backoff(sample_chunk[:mid], eval_model, eos_token_id)
+        torch.cuda.empty_cache()
+        nll_b, count_b = _score_batch_with_oom_backoff(sample_chunk[mid:], eval_model, eos_token_id)
+        return nll_a + nll_b, count_a + count_b
+
+
 def compute_gen_ppl_flm_compatible(
     raw_full_ids_list: list[list[int]],
     source_tokenizer,
@@ -206,7 +229,7 @@ def compute_gen_ppl_flm_compatible(
             sample_chunk = input_ids[lo:hi]
             if sample_chunk.shape[-1] < 2:
                 continue
-            weighted_nll, valid_count = _score_batch(
+            weighted_nll, valid_count = _score_batch_with_oom_backoff(
                 sample_chunk, eval_model, eos_token_id
             )
             total_weighted_nll += weighted_nll
