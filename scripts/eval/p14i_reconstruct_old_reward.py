@@ -86,9 +86,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--policies", nargs="+", default=None, help="subset of manifest policies; default: all")
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--manifest-path", default=MANIFEST_PATH,
+                         help="P14i Phase B reuses this script for the 2 new position-bias arms via "
+                              "--manifest-path outputs/p14i/phase_b_reward/manifest_9policy.json; "
+                              "default reproduces Phase A's own invocation unchanged.")
+    parser.add_argument("--out-dir", default=OUT_DIR,
+                         help="P14i Phase B writes to outputs/p14i/phase_b_reward/per_corpus for the 2 "
+                              "new arms only (the 7 original policies' reconstructed_reward.json are "
+                              "reused verbatim from Phase A, never regenerated); default unchanged.")
     args = parser.parse_args()
 
-    with open(MANIFEST_PATH) as f:
+    with open(args.manifest_path) as f:
         manifest = json.load(f)["policies"]
 
     bert_tokenizer = AutoTokenizer.from_pretrained("bert-base-uncased")
@@ -106,8 +114,8 @@ def main():
         n_avail = sum(1 for r in results if r["available"])
         mean_reward = sum(r["reward"] for r in results if r["available"]) / max(n_avail, 1)
         print(f"{policy}: {n_avail}/{len(results)} available, mean_reward={mean_reward:.4f}")
-        os.makedirs(f"{OUT_DIR}/{policy}", exist_ok=True)
-        with open(f"{OUT_DIR}/{policy}/reconstructed_reward.json", "w") as f:
+        os.makedirs(f"{args.out_dir}/{policy}", exist_ok=True)
+        with open(f"{args.out_dir}/{policy}/reconstructed_reward.json", "w") as f:
             json.dump({"policy": policy, "n_available": n_avail, "n_total": len(results),
                        "mean_reward": mean_reward, "records": results}, f, indent=2)
 
