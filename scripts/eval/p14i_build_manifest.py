@@ -6,7 +6,16 @@ falls back to line-anchored parsing of the corresponding `sample_text/*.md`
 export only if the JSON is unexpectedly missing. Never regenerates a
 historical corpus. Asserts exactly 1000 distinct sample IDs per policy and
 flags (never silently drops) any missing field.
+
+P14i Phase B reuses this exact builder for the 9-policy manifest (the 7
+above plus the 2 position-bias arms from Phase A Part 2) via the
+`--policies`/`--output-path` flags below -- purely additive: calling this
+script with no args still iterates only the original 7-key
+`PHASE_A_POLICIES` list and writes to the original hardcoded path, so Phase
+A's own `outputs/p14i/phase_a/manifest.json` reproduces byte-for-byte,
+unchanged.
 """
+import argparse
 import json
 import os
 import re
@@ -15,6 +24,10 @@ MAUVE_KNOWN = {
     "native": 0.811, "step0": 0.688, "mlp_step600": 0.680,
     "transformer_step700": 0.691, "mlp_step1000": 0.644,
     "transformer_step1000": 0.716, "transformer_step2000": 0.569,
+    # P14i Phase B additions -- mean MAUVE across the same 5 reference
+    # subsets, already computed in Phase A Part 2, reused verbatim
+    # (outputs/p14i/phase_a/mauve/posbias_*_summary.json).
+    "posbias_a_alpha0": 0.70756, "posbias_b_alpha0.15": 0.76948,
 }
 
 SOURCES = {
@@ -47,7 +60,23 @@ SOURCES = {
         "md": None,  # no sample_text export exists for this arm; JSON (+shards) is the only source
         "shards": [f"outputs/p14g/transformer/eval/step2000_H85_n1000_shard{i}.json" for i in range(8)],
     },
+    # P14i Phase B additions -- merged N=1000 records with raw_full_ids
+    # already exist from Phase A Part 2 generation, no shard/markdown
+    # fallback needed (confirmed present).
+    "posbias_a_alpha0": {
+        "json": "outputs/p14i/phase_a/posbias_a_alpha0/posbias_a_alpha0_n1000.json",
+        "md": None,
+    },
+    "posbias_b_alpha0.15": {
+        "json": "outputs/p14i/phase_a/posbias_b_alpha0.15/posbias_b_alpha0.15_n1000.json",
+        "md": None,
+    },
 }
+
+PHASE_A_POLICIES = [
+    "native", "step0", "mlp_step600", "transformer_step700",
+    "mlp_step1000", "transformer_step1000", "transformer_step2000",
+]
 
 REQUIRED_RECORD_FIELDS = ["seed", "raw_full_ids", "decoded_text"]
 LINE_RE = re.compile(r"^(\d+)\.\s(.*)$")
@@ -95,8 +124,16 @@ def inventory_markdown(path: str) -> dict:
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output-path", default="outputs/p14i/phase_a/manifest.json")
+    parser.add_argument("--policies", nargs="+", default=None,
+                         help="subset of SOURCES keys; default: the original Phase A 7-policy list")
+    args = parser.parse_args()
+
+    policies = args.policies or PHASE_A_POLICIES
     manifest = {}
-    for policy, src in SOURCES.items():
+    for policy in policies:
+        src = SOURCES[policy]
         entry = None
         if src.get("json") and os.path.exists(src["json"]):
             entry = inventory_json(src["json"])
@@ -116,7 +153,7 @@ def main():
         manifest[policy] = entry
 
     all_ok = all(e["ok"] for e in manifest.values())
-    out_path = "outputs/p14i/phase_a/manifest.json"
+    out_path = args.output_path
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "w") as f:
         json.dump({"all_ok": all_ok, "policies": manifest}, f, indent=2)
