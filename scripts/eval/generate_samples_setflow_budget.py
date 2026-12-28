@@ -408,6 +408,14 @@ def main() -> None:
         # `feature_schema` carrying this field, and finally to "mlp" --
         # every pre-P14g checkpoint loads exactly as before.
         architecture = feature_schema.get("architecture", policy_cfg.get("architecture", "mlp"))
+        # P14i: position-bias checkpoints set use_budget_prior=False and
+        # position_bias_enabled=True (mutually exclusive with the old budget
+        # prior by BudgetMaskPolicy's own constructor assertion) -- read both
+        # from feature_schema first, same two-level priority already used for
+        # every other P14g/P14i field here.
+        use_budget_prior = bool(feature_schema.get("use_budget_prior", policy_cfg.get("use_budget_prior", True)))
+        position_bias_enabled = bool(feature_schema.get("position_bias_enabled", policy_cfg.get("position_bias_enabled", False)))
+        position_bias_init_alpha = float(feature_schema.get("position_bias_init_alpha", policy_cfg.get("position_bias_init_alpha", 0.0)))
         # Policy stays on CPU -- rollout observations are CPU tensors by
         # design (see `train_grpo_setflow_budget.py`'s identical choice).
         policy = BudgetMaskPolicy(
@@ -415,12 +423,14 @@ def main() -> None:
             num_scalar_features=num_scalar_features,
             hidden_dim=feature_schema.get("hidden_dim", policy_cfg.get("hidden_dim", 128)),
             dropout=0.0,
-            use_budget_prior=policy_cfg.get("use_budget_prior", True),
+            use_budget_prior=use_budget_prior,
             residual_blocks=int(policy_cfg.get("residual_blocks", 0)),
             architecture=architecture,
             transformer_blocks=int(feature_schema.get("transformer_blocks", policy_cfg.get("transformer_blocks", 2))),
             transformer_heads=int(feature_schema.get("transformer_heads", policy_cfg.get("transformer_heads", 4))),
             transformer_ffn_dim=int(feature_schema.get("transformer_ffn_dim", policy_cfg.get("transformer_ffn_dim", 512))),
+            position_bias_enabled=position_bias_enabled,
+            position_bias_init_alpha=position_bias_init_alpha,
         )
         policy.load_state_dict(payload["policy_state_dict"])
         policy.eval()
