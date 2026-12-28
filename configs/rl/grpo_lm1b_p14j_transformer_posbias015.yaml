@@ -1,0 +1,102 @@
+# P14j: P14i-D's recommended training run. Two-layer Transformer controller
+# (identical architecture to grpo_lm1b_p14g_transformer.yaml), initialized
+# from calibrated position-bias Arm B (alpha=0.15, P14i-C's best-performing
+# untrained initialization), trained with the entropy-floor reward at
+# lambda_h=32 (P14i-D's recommended setting -- flips the reward's
+# correlation with MAUVE from -0.483 to +0.833 on the original 9 policies,
+# fixes both training-drift pairwise comparisons that were wrong at
+# lambda_h=8, see docs/p14i_d_entropy_sweep.md). h_floor/lambda_rep4
+# unchanged from production (0.85 / 6.0).
+#
+# position_bias_enabled/position_bias_init_alpha/position_bias_len wiring
+# into this trainer's policy_kwargs is NEW as of this run (previously only
+# wired into eval-only generation/checkpoint-building paths) -- verified via
+# a disposable 4-update smoke run on real hardware: the constructed policy's
+# `position_bias`/`bias_init` buffers matched
+# outputs/p14i/transformer/policy_posbias_b_alpha0.15.pt byte-for-byte
+# (torch.equal) before any training step ran.
+#
+# Single-GPU, 2 workers -- GPU0 was occupied by another user's unrelated job
+# at launch time (shared server), so this run uses only the free GPU
+# (mapped to cuda:0 via CUDA_VISIBLE_DEVICES at launch), matching
+# grpo_lm1b_p14g_transformer.yaml's own single-GPU precedent exactly
+# (num_gpus=1, num_workers=2). NOTE: per the established P14c/P14h finding,
+# active GRPO training is already GPU-saturated by concurrent backward
+# passes, so MORE workers would not help even with 2 GPUs available --
+# P14c's own 1500-update 2xA40 production run used only 4 total workers
+# (2/GPU), not 8; this single-GPU run intentionally does not over-provision
+# workers either.
+
+run_name: transformer_posbias015_lh32
+seed: 1234
+output_dir: ${cwd:}/outputs/p14j/${run_name}
+resume_from: null
+
+generator:
+  checkpoint_path: /home.na1/ad.wsu.edu/khiem.tran/pvt/checkpoints/BlockFlow/setflow_p11_lm1b_packed_150m_ep9-ba130000-rank0.pt
+  config_path: null
+  expected_batch: 130000
+  num_flow_steps: 16
+  time_schedule: uniform_physical
+  token_decode: argmax
+  frozen: true
+  num_gpus: 1
+  num_workers: 2
+
+budget:
+  constraint: at_most
+  train_rounds: [85]
+  test_rounds_seen: [85]
+
+policy:
+  rollout_mode: local_adaptive
+  window: 16
+  mask_distribution: feasible_bernoulli
+  architecture: transformer
+  hidden_dim: 128
+  transformer_blocks: 2
+  transformer_heads: 4
+  transformer_ffn_dim: 512
+  residual_blocks: 0   # unused by the transformer architecture
+  num_layers: 1         # reserved, unused directly (transformer_blocks is the real depth knob)
+  num_heads: 4           # reserved, unused directly (transformer_heads is the real knob)
+  dropout: 0.0
+  use_budget_prior: false   # MUST be false -- BudgetMaskPolicy raises if both this and position_bias_enabled are true
+  position_bias_enabled: true
+  position_bias_init_alpha: 0.15
+  position_bias_len: 16
+  use_extended_scalars: true   # 15 scalars (12 legacy + 3 early-confidence at calls 4/8/12)
+  embedding_enabled: false     # candidate embeddings off, matching every P14g/P14i arm
+
+reward:
+  mode: lm1b_quality_entropy_floor
+  scorer_model: gpt2
+  h_floor: 0.85
+  lambda_h: 32.0     # P14i-D's recommended setting (production default was 8.0)
+  lambda_rep4: 6.0
+  cost_penalty: 0.0
+
+grpo:
+  num_updates: 1500       # TOTAL OPTIMIZER STEPS (two_pass_ppo semantics) -- 750 groups x 2 passes = 6000 trajectories
+  group_size: 8
+  groups_per_update: 1
+  epochs: 2               # passes per group -- pass 1 ratio~=1 (cannot clip), pass 2 can actually clip
+  two_pass_ppo: true
+  policy_lr: 3.0e-5
+  clip_eps: 0.2
+  max_grad_norm: 1.0
+  eps_a: 1.0e-4
+
+logging:
+  log_every: 10
+  save_every: 50     # fallback cadence, superseded by eval_steps below
+  eval_every: 100    # fallback cadence, superseded by eval_steps below
+  eval_steps: [0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500]
+  eval_steps_n_samples: 150
+  diagnostics_every: 10   # summarize steps.jsonl every N successful optimizer steps
+
+hydra:
+  run:
+    dir: ${output_dir}
+  job:
+    chdir: true
