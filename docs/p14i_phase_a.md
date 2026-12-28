@@ -21,6 +21,19 @@ Frozen networks throughout. Nothing under `outputs/p14g/` or `outputs/p14h/` was
 modified. Git revision at the start of this phase: `f1cf64f` (branch
 `p14-stage2-grpo`). Hardware: 2x NVIDIA A40, 48 CPU cores.
 
+> **Update (P14i Phase B, `docs/p14i_b_reward_fix.md`):** Part 3's offline
+> distributional reward below was later found to have two implementation
+> bugs — the real reference distribution was fit on individual LM1B
+> sentences instead of the packed multi-sentence sequences the generator
+> actually trains on/produces, and a clipping-order inconsistency affected
+> every consistency check. Fixing both raised the reward's correlation with
+> MAUVE from ρ=0.179 (reported below) to ρ=0.750 on the same 7 policies, and
+> corrected the native-vs-step0 direction this phase got backwards. The
+> **position-bias results in Part 2 are unaffected** (no bug found there).
+> See `docs/p14i_b_reward_fix.md` for the corrected numbers and final
+> recommendation — do not use Part 3's numbers below as the final word on
+> the reward.
+
 ## Part 1 — Manifest
 
 All 7 corpora reused verbatim, zero regeneration (`scripts/eval/p14i_build_manifest.py`
@@ -233,6 +246,12 @@ takes.
 
 ## Part 3 — Offline distributional reward
 
+> **Superseded by P14i Phase B** (`docs/p14i_b_reward_fix.md`): the reference
+> distribution fit below (3a–3b) used individual LM1B sentences instead of
+> the packed 128-token sequences the generator actually produces — a real
+> bug, fixed in Phase B. The numbers in 3c–3f below reflect the buggy
+> reference; see Phase B for corrected values before drawing conclusions.
+
 ### 3a–3b. Feature extraction and cluster model
 
 `src/rl/density_features.py` (new module): GPT-2-small `hidden_states[-1]`
@@ -411,19 +430,22 @@ residual head interacts constructively or destructively with a non-flat
 `bias_init` is untested and should be the next experiment if this direction is
 pursued.
 
-**Distributional reward (Part 3): not ready, recommend against deployment in its
-current form.** The reward (a) has a statistically non-significant correlation
-with MAUVE at n=7 (and the only metric that IS significant — filtered entropy —
-is already available far more cheaply without any PCA/K-means machinery), (b)
-fails on exactly the single largest, most consequential comparison in this
-project (native vs. step0), and (c) already produces double-digit-percentage
-GRPO-advantage reversals at a modest `lambda=0.1` in a stress test — a sign that
-blending it into training risks measurably changing which samples get
-reinforced for reasons uncorrelated with actual distributional quality. If this
-direction is revisited, the clustering's limited dynamic range (tightly clipped
-near −2 for every policy) should be addressed first — e.g. more real-reference
-data per fold, fewer clusters, or a different feature space altogether — before
-any offline-sensitivity work is repeated.
+**Distributional reward (Part 3): SUPERSEDED — see `docs/p14i_b_reward_fix.md`
+for the corrected analysis and final recommendation.** The conclusions
+originally drawn here (non-significant correlation, failure on native-vs-step0,
+double-digit GRPO reversals) were based on a reward fit with a real
+implementation bug — the reference distribution was built from individual
+LM1B sentences rather than the packed multi-sentence sequences the generator
+actually trains on/produces. P14i Phase B fixed this (plus a separate
+clipping-order bug in the consistency checks) and reran the full analysis:
+the corrected correlation with MAUVE is ρ=0.750 (was 0.179) on the same 7
+policies, and the native-vs-step0 direction is now correct. **The final
+recommendation is still against deployment** — pairwise reliability remains
+inconsistent and the reward is actively harmful for exactly the comparisons
+the existing reward already handles well — but for the *corrected* reasons
+documented in Phase B, not the ones above. Treat this paragraph as historical;
+do not cite the ρ=0.179 figure or the specific failure modes listed above as
+current.
 
 ## Artifacts
 
