@@ -193,6 +193,106 @@ def partial_forced_bernoulli_sample(
     return mask, logprob
 
 
+def clip_target_count(A: int, b: int, r: int, n: int, boundary_eps: float = 1e-3) -> float:
+    """P14i: the expected-commit-count target for `calibrate_intercept`,
+    clipped into `[max(1,r), n]` per spec, then pulled a small `boundary_eps`
+    inside both ends. Both boundaries are reached only in the limit
+    `c -> -inf`/`c -> +inf` under `_expected_count` (see there) -- an EXACT
+    boundary target has no finite solution, so solving for a point
+    `boundary_eps` inside is a documented, deliberate approximation, not an
+    oversight. `boundary_eps=1e-3` keeps the resulting `c` comfortably inside
+    the bisection bracket `[-60, 60]` (worst case, `alpha=0.5`/`n=16`, needs
+    `c ~= 17.2`) and far from float64 sigmoid saturation (`|z| ~= 745`)."""
+    lo, hi = float(max(1, r)), float(n)
+    target = min(max(float(A) / max(b, 1), lo), hi)
+    return min(max(target, lo + boundary_eps), hi - boundary_eps)
+
+
+def _stable_sigmoid(z: float) -> float:
+    if z >= 0:
+        return 1.0 / (1.0 + math.exp(-z))
+    ez = math.exp(z)
+    return ez / (1.0 + ez)
+
+
+def _stable_log1m_sigmoid(z: float) -> float:
+    """`log(1 - sigmoid(z))`, stable for large |z| (mirrors this module's
+    `_logsigmoid_pair`, in pure Python since calibration operates on a plain
+    list of floats, not tensors)."""
+    if z >= 0:
+        return -z - math.log1p(math.exp(-z))
+    return -math.log1p(math.exp(z))
+
+
+def _expected_count(bias_init_vals: List[float], r: int, c: float) -> float:
+    """Exact expected number of committed positions under logits
+    `z_i = c + bias_init_vals[i]`, for the SAME two distributions
+    `partial_forced_bernoulli_sample` actually implements:
+
+    - `r == 0`: `sum(p_i) / (1 - prod(1-p_i))` -- the nonempty-conditioned
+      expectation (`nonempty_bernoulli_sample`'s exact law). The denominator
+      is computed as `-expm1(sum(log(1-p_i)))`, matching the spec's
+      "compute the denominator via log1p and expm1" and this module's own
+      `logsumexp`-over-`log1p` convention in `nonempty_bernoulli_logprob`.
+    - `r > 0`: `r + sum(p_i for i in the optional suffix)` -- no
+      normalization, matching `partial_forced_bernoulli_sample`'s actual
+      (unconditioned-suffix) law exactly."""
+    n = len(bias_init_vals)
+    if r >= n:
+        return float(n)  # defensive only; callers must not reach calibration for r>=n (see calibrate_intercept)
+    if r == 0:
+        ps = [_stable_sigmoid(c + bv) for bv in bias_init_vals]
+        log1m = [_stable_log1m_sigmoid(c + bv) for bv in bias_init_vals]
+        denom = -math.expm1(sum(log1m))
+        return sum(ps) / denom
+    ps_opt = [_stable_sigmoid(c + bv) for bv in bias_init_vals[r:]]
+    return r + sum(ps_opt)
+
+
+def calibrate_intercept(
+    bias_init_vals: List[float], r: int, target: float,
+    bracket: tuple = (-60.0, 60.0), tol: float = 1e-9, max_iter: int = 100,
+) -> float:
+    """P14i: solves for the scalar intercept `c` (added identically to every
+    position's FROZEN `bias_init` offset, never to the learned
+    `position_bias`/neural residual) such that `_expected_count(bias_init_vals,
+    r, c) == target`, by bisection. `_expected_count` is strictly increasing
+    in `c` for fixed, possibly-unequal per-position `bias_init_vals` (each
+    `p_i(c)=sigmoid(c+bias_init_vals[i])` is strictly increasing, and both the
+    `r==0` and `r>0` expectations are monotonic transforms/sums of the `p_i`),
+    so bisection is well-posed -- `scripts/eval/p14i_calibration_verify.py`
+    additionally checks this numerically (a dense monotonicity sweep) rather
+    than relying on this docstring's claim alone. No closed form is used even
+    for the degenerate `bias_init_vals==0` case (`alpha=0`): a single,
+    uniformly-tested code path is safer than a parallel closed-form branch
+    that could silently diverge from this one exactly at the boundary most
+    relevant to the `alpha=0` arm."""
+    n = len(bias_init_vals)
+    if r >= n:
+        raise ValueError(
+            f"calibrate_intercept requires r < n (r>=n is the deterministic "
+            f"bypass case and must never reach calibration), got r={r}, n={n}"
+        )
+    lo_c, hi_c = bracket
+    f_lo, f_hi = _expected_count(bias_init_vals, r, lo_c), _expected_count(bias_init_vals, r, hi_c)
+    if not (f_lo <= target <= f_hi):
+        raise ValueError(
+            f"target={target} outside achievable range [{f_lo},{f_hi}] for bracket={bracket} "
+            f"-- widen the bracket or check the target computation"
+        )
+    mid = 0.5 * (lo_c + hi_c)
+    for _ in range(max_iter):
+        mid = 0.5 * (lo_c + hi_c)
+        f_mid = _expected_count(bias_init_vals, r, mid)
+        if abs(f_mid - target) < tol:
+            return mid
+        if f_mid < target:
+            lo_c = mid
+        else:
+            hi_c = mid
+    return mid
+
+
 class ResidualMLPBlock(nn.Module):
     """P14c: one pre-normalized residual MLP block (spec section 4):
     `x + fc2(GELU(fc1(LayerNorm(x))))` -- two biased `dim -> dim` linears,
@@ -319,13 +419,38 @@ class BudgetMaskPolicy(nn.Module):
         transformer_blocks: int = 2,
         transformer_heads: int = 4,
         transformer_ffn_dim: int = 512,
+        position_bias_enabled: bool = False,
+        position_bias_init_alpha: float = 0.0,
+        position_bias_len: int = 16,
     ) -> None:
         super().__init__()
         del num_layers, num_heads  # reserved for a future shallow-transformer variant; unused by this MLP
         if architecture not in ARCHITECTURES:
             raise ValueError(f"architecture={architecture!r} must be one of {ARCHITECTURES}")
+        if position_bias_enabled and use_budget_prior:
+            raise ValueError(
+                "position_bias_enabled=True supersedes the old budget-prior intercept "
+                "entirely -- pass use_budget_prior=False explicitly so it's unambiguous "
+                "which intercept mechanism governs the logits."
+            )
         self.architecture = architecture
         self.use_budget_prior = use_budget_prior
+        self.position_bias_enabled = position_bias_enabled
+        self.position_bias_len = position_bias_len
+        if position_bias_enabled:
+            # P14i: a learnable, per-OFFSET (not per-architecture, not
+            # per-position-in-canvas) bias added to every round's logits,
+            # calibrated at generation time (see `compute_adaptive_logits`)
+            # so the EXPECTED commit count matches the old budget-prior's
+            # target exactly at init -- these two tensors live directly on
+            # `BudgetMaskPolicy`, not under `head`/`head_t`, because they are
+            # architecture-independent and non-neural, the same property
+            # that already makes the MLP/Transformer architectures produce
+            # byte-identical logits at the old zero-init baseline.
+            d = torch.arange(position_bias_len, dtype=torch.float32)
+            bias_init = -position_bias_init_alpha * d
+            self.position_bias = nn.Parameter(bias_init.clone())  # trainable
+            self.register_buffer("bias_init", bias_init.clone())  # frozen, calibration-only
         if architecture == "mlp":
             self.input_proj = nn.Linear(token_embed_dim + num_scalar_features, hidden_dim)
             self.pool_proj = nn.Linear(hidden_dim, hidden_dim)
@@ -437,6 +562,7 @@ class BudgetMaskPolicy(nn.Module):
     def compute_adaptive_logits(
         self, token_embeds: torch.Tensor, scalars: torch.Tensor, b: int, H: int, A: int, n: int,
         eligible_positions: Optional[List[int]] = None,
+        r: Optional[int] = None,
     ) -> torch.Tensor:
         """P14c: identical shared body to `compute_logits`, but the
         budget-aware prior additionally uses `A` (global unresolved count)
@@ -444,7 +570,14 @@ class BudgetMaskPolicy(nn.Module):
 
         P14g: `eligible_positions` (default `None`, ignored by the MLP
         architecture -- every pre-P14g call site is unaffected) is REQUIRED
-        when `architecture='transformer'` -- see `_transformer_body`."""
+        when `architecture='transformer'` -- see `_transformer_body`.
+
+        P14i: when `self.position_bias_enabled`, the scalar budget-prior
+        intercept is replaced entirely by a per-offset calibrated intercept
+        `c + position_bias[d_i]` (see `__init__`/`calibrate_intercept`),
+        requiring both `eligible_positions` and `r` (default `None`, ignored
+        by every pre-P14i call/checkpoint -- `position_bias_enabled` defaults
+        `False`)."""
         del H
         if self.architecture == "mlp":
             combined = self._shared_body(token_embeds, scalars)
@@ -452,6 +585,22 @@ class BudgetMaskPolicy(nn.Module):
         else:
             combined = self._transformer_body(scalars, eligible_positions)
             residual = self.head_t(combined).squeeze(-1)  # (n,)
+        if self.position_bias_enabled:
+            if eligible_positions is None or r is None:
+                raise ValueError("position_bias_enabled requires both eligible_positions and r")
+            f = eligible_positions[0]  # == min(U) always, by mandatory_prefix's own invariant
+            d_idx = [p - f for p in eligible_positions]
+            if max(d_idx) >= self.position_bias_len:
+                raise ValueError(
+                    f"offset {max(d_idx)} >= position_bias_len={self.position_bias_len} "
+                    f"-- eligible_positions={eligible_positions}"
+                )
+            d_t = torch.tensor(d_idx, dtype=torch.long, device=residual.device)
+            pb = self.position_bias[d_t]  # TRAINABLE -- contributes to the actually-served logits
+            bias_init_vals = self.bias_init[d_t].tolist()  # FROZEN -- calibration input only, never learned weights
+            target = clip_target_count(A, b, r, n)
+            c = calibrate_intercept(bias_init_vals, r, target)
+            return c + pb + residual
         if self.use_budget_prior:
             return self._budget_prior_logit(b, A=A, n=n) + residual
         return residual
@@ -502,7 +651,7 @@ class BudgetMaskPolicy(nn.Module):
         by the transformer architecture."""
         if n <= 1 or r >= n:
             return torch.ones(n, dtype=torch.bool), torch.tensor(0.0)
-        logits = self.compute_adaptive_logits(token_embeds, scalars, b, H, A, n, eligible_positions=eligible_positions)
+        logits = self.compute_adaptive_logits(token_embeds, scalars, b, H, A, n, eligible_positions=eligible_positions, r=r)
         return partial_forced_bernoulli_sample(logits, r, generator=generator)
 
     def adaptive_log_prob(
@@ -519,5 +668,5 @@ class BudgetMaskPolicy(nn.Module):
     ) -> torch.Tensor:
         if n <= 1 or r >= n:
             return torch.tensor(0.0)
-        logits = self.compute_adaptive_logits(token_embeds, scalars, b, H, A, n, eligible_positions=eligible_positions)
+        logits = self.compute_adaptive_logits(token_embeds, scalars, b, H, A, n, eligible_positions=eligible_positions, r=r)
         return partial_forced_bernoulli_logprob(logits, r, mask)
