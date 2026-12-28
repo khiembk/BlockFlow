@@ -268,8 +268,21 @@ def main(cfg: DictConfig) -> None:
         transformer_blocks=int(cfg.policy.get("transformer_blocks", 2)),
         transformer_heads=int(cfg.policy.get("transformer_heads", 4)),
         transformer_ffn_dim=int(cfg.policy.get("transformer_ffn_dim", 512)),
+        # P14j: wires the P14i position-bias controller (previously only
+        # constructed by the eval-only checkpoint builder/generation paths)
+        # into actual GRPO training -- defaults preserve every pre-P14j
+        # config's behavior exactly (position_bias_enabled=False, matching
+        # BudgetMaskPolicy's own default).
+        position_bias_enabled=bool(cfg.policy.get("position_bias_enabled", False)),
+        position_bias_init_alpha=float(cfg.policy.get("position_bias_init_alpha", 0.0)),
+        position_bias_len=int(cfg.policy.get("position_bias_len", 16)),
     )
     policy = BudgetMaskPolicy(**policy_kwargs)
+    if policy.position_bias_enabled:
+        log.info(
+            "position_bias_enabled=True, init_alpha=%s, position_bias==bias_init at construction: %s",
+            policy_kwargs["position_bias_init_alpha"], torch.equal(policy.position_bias, policy.bias_init),
+        )
     optimizer = torch.optim.AdamW(policy.parameters(), lr=cfg.grpo.policy_lr)
     num_trainable = sum(p.numel() for p in policy.parameters() if p.requires_grad)
     log.info("BudgetMaskPolicy trainable parameter count: %d", num_trainable)
