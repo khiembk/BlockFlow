@@ -14,6 +14,11 @@ script with no args still iterates only the original 7-key
 `PHASE_A_POLICIES` list and writes to the original hardcoded path, so Phase
 A's own `outputs/p14i/phase_a/manifest.json` reproduces byte-for-byte,
 unchanged.
+
+P14i Phase D reuses this builder again, additively, for an 11-policy
+manifest (the 9 above plus the 2 stronger untrained position-bias arms from
+Phase C, alpha=0.30/0.50) via the same `--policies`/`--output-path` flags;
+`PHASE_A_POLICIES` (the no-args default) is still untouched at 7 entries.
 """
 import argparse
 import json
@@ -28,6 +33,10 @@ MAUVE_KNOWN = {
     # subsets, already computed in Phase A Part 2, reused verbatim
     # (outputs/p14i/phase_a/mauve/posbias_*_summary.json).
     "posbias_a_alpha0": 0.70756, "posbias_b_alpha0.15": 0.76948,
+    # P14i Phase D additions -- full-precision mean MAUVE across the same 5
+    # reference subsets, already computed in Phase C, reused verbatim
+    # (outputs/p14i/phase_c/mauve/posbias_*_summary.json).
+    "posbias_c_alpha0.3": 0.7486664568847385, "posbias_d_alpha0.5": 0.7557502013355425,
 }
 
 SOURCES = {
@@ -69,6 +78,16 @@ SOURCES = {
     },
     "posbias_b_alpha0.15": {
         "json": "outputs/p14i/phase_a/posbias_b_alpha0.15/posbias_b_alpha0.15_n1000.json",
+        "md": None,
+    },
+    # P14i Phase D additions -- merged N=1000 records with raw_full_ids
+    # already exist from Phase C generation.
+    "posbias_c_alpha0.3": {
+        "json": "outputs/p14i/phase_c/posbias_c_alpha0.3/posbias_c_alpha0.3_n1000.json",
+        "md": None,
+    },
+    "posbias_d_alpha0.5": {
+        "json": "outputs/p14i/phase_c/posbias_d_alpha0.5/posbias_d_alpha0.5_n1000.json",
         "md": None,
     },
 }
