@@ -11,6 +11,11 @@ differs (`use_budget_prior=False`, `position_bias_enabled=True`,
 brand-new arms; any partial shards already on disk are picked up for free by
 `missing_ids`-driven resume. Exactly 2000 new samples total (1000/arm), zero
 new generation beyond that.
+
+P14i Phase C reuses this launcher unchanged for 2 stronger arms (alpha=0.30,
+0.50) via the `--root`/`--arms` flags, writing to `outputs/p14i/phase_c`
+instead of mutating `outputs/p14i/phase_a` -- `ROOT` is now a CLI-resolved
+value (default unchanged) rather than a hardcoded module constant.
 """
 import argparse
 import json
@@ -38,11 +43,14 @@ SHARD_SIZE = 25
 ARMS = {
     "posbias_a_alpha0": {"policy_checkpoint": "outputs/p14i/mlp/policy_posbias_a_alpha0.pt", "alpha": 0.0},
     "posbias_b_alpha0.15": {"policy_checkpoint": "outputs/p14i/mlp/policy_posbias_b_alpha0.15.pt", "alpha": 0.15},
+    # P14i Phase C additions -- stronger, untrained position-bias arms.
+    "posbias_c_alpha0.3": {"policy_checkpoint": "outputs/p14i/mlp/policy_posbias_c_alpha0.3.pt", "alpha": 0.30},
+    "posbias_d_alpha0.5": {"policy_checkpoint": "outputs/p14i/mlp/policy_posbias_d_alpha0.5.pt", "alpha": 0.50},
 }
 
 
-def _bulk_dispatch(arm, pool, policy, use_ext, emb, generator_sha256, special_ids, num_workers, meta):
-    ids = missing_ids(ROOT, arm)
+def _bulk_dispatch(root, arm, pool, policy, use_ext, emb, generator_sha256, special_ids, num_workers, meta):
+    ids = missing_ids(root, arm)
     print(f"[{arm}] {len(ids)} missing IDs, dispatching in batches of {num_workers}, shards of {SHARD_SIZE}", flush=True)
     policy_state_dict = {k: v.cpu() for k, v in policy.state_dict().items()}
     done = 0
@@ -66,7 +74,7 @@ def _bulk_dispatch(arm, pool, policy, use_ext, emb, generator_sha256, special_id
                 shard_records.append(rec)
         shard_records.sort(key=lambda r: r["sample_id"])
         lo, hi = shard_records[0]["sample_id"], shard_records[-1]["sample_id"]
-        write_shard(ROOT, arm, lo, hi, meta, shard_records)
+        write_shard(root, arm, lo, hi, meta, shard_records)
         done += len(shard_records)
         elapsed = time.time() - t_start
         rate = done / elapsed if elapsed > 0 else 0.0
@@ -79,9 +87,14 @@ def _bulk_dispatch(arm, pool, policy, use_ext, emb, generator_sha256, special_id
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--num-workers", type=int, default=8, help="total workers across 2 GPUs (P14h benchmark: 8 won)")
-    parser.add_argument("--arms", nargs="+", default=list(ARMS.keys()))
+    parser.add_argument("--arms", nargs="+", default=list(ARMS.keys())[:2],
+                         help="default: the original Phase A arms only (a_alpha0, b_alpha0.15)")
+    parser.add_argument("--root", default=ROOT,
+                         help="output root; Phase C passes outputs/p14i/phase_c so Phase A's own "
+                              "outputs/p14i/phase_a tree is never touched")
     args = parser.parse_args()
     num_workers = args.num_workers
+    root = args.root
 
     loaded = load_frozen_setflow_generator(checkpoint_path=CKPT, config_path=None, expected_batch=130000, device="cuda:0")
     loaded.model.eval()
@@ -124,7 +137,7 @@ def main():
 
         verify_local_adaptive(
             arm, loaded.model, loaded.tokenizer, policy, pool, use_ext, emb,
-            gen_sha, loaded.batch, output_dir=f"{ROOT}/verify",
+            gen_sha, loaded.batch, output_dir=f"{root}/verify",
         )
         meta = {
             "generator_checkpoint_sha256": gen_sha, "policy_checkpoint_path": cfg["policy_checkpoint"],
@@ -135,8 +148,8 @@ def main():
             },
             "base_seed": BASE_SEED,
         }
-        _bulk_dispatch(arm, pool, policy, use_ext, emb, gen_sha, special_ids, num_workers, meta)
-        report = write_completion_report(ROOT, arm)
+        _bulk_dispatch(root, arm, pool, policy, use_ext, emb, gen_sha, special_ids, num_workers, meta)
+        report = write_completion_report(root, arm)
         print(f"[{arm}] COMPLETE: {json.dumps(report)}", flush=True)
 
     if pool is not None:
