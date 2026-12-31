@@ -48,10 +48,12 @@ Repetition stayed negligible (<0.15%) at every checkpoint. At N=100, step1500
 looked like the clear best checkpoint (MAUVE 0.971, tightest spread of the
 whole run).
 
-### N=1000 confirmation (steps 1400 and 1500) -- a critical correction
+### N=1000 confirmation (steps 1200, 1300, 1400, 1500) -- a critical correction
 
 | step | clean GenPPL | FLM GenPPL | filtered entropy | rep-4gram | MAUVE mean (sample SD) |
 |---|---|---|---|---|---|
+| 1200 | 130.85 | 87.42 | 4.172 | 0.12% | 0.647 (0.034) |
+| 1300 | 119.74 | 80.90 | 4.156 | 0.17% | 0.742 (0.052) |
 | 1400 | **117.69** | **77.91** | 4.148 | 0.21% | **0.749** (0.018) |
 | 1500 (final) | 125.06 | 84.83 | 4.160 | **0.12%** | 0.708 (0.034) |
 
@@ -66,10 +68,16 @@ N=1000 value correctly), confirming N=100 MAUVE comparisons between
 checkpoints this close are not reliable for ranking and N=1000 should be
 treated as the trustworthy number whenever the two disagree.
 
+Filling in the 1200/1300 trend (closing the gap between step800 and
+step1400) shows both GenPPL variants and MAUVE improving in the second half
+of training, with step1400 the peak and step1500 a slight regression on
+GenPPL/MAUVE (step1500's only edge is a marginally lower rep-4gram, not
+decisive). step1200's lower MAUVE (0.647) relative to 1300/1400 is
+consistent with it being the least-trained of the four, not noise -- its
+sample SD (0.034) is in the same tight range as the other N=1000 runs.
+
 **Current recommendation: `policy_step1400.pt`, not the nominally-final
-`policy_step1500.pt`**, based on the N=1000 evaluation. (Checkpoints 1200
-and 1300 are being evaluated at N=1000 as a follow-up to fill in the
-trend between 800 and 1400 at the same robust scale -- see below.)
+`policy_step1500.pt`**, based on the full N=1000 trend above.
 
 ## Generation infrastructure notes (N=1000 scale)
 
@@ -99,6 +107,60 @@ previously flying blind for hours with no way to distinguish "slow" from
 "stuck") and natural resumability if interrupted. Once node load eased back
 to a normal ~3-130 range, both checkpoints' full N=1000 runs completed in a
 few hours with zero errors.
+
+**`--device cuda:1` bug in `generate_samples_setflow_budget.py`.**
+`run_local_adaptive_record` (line ~318) derives the rollout device via
+`next(model.parameters()).device.type`, which returns the bare string
+`"cuda"` (index stripped), not `"cuda:1"`. Tensors built from that string
+silently land on the process's default CUDA device (index 0) while the
+model's own weights stay on whatever device `--device` actually loaded them
+onto -- a device mismatch that only manifests when targeting a non-zero GPU
+index directly (`--device cuda:0` is unaffected, since index 0 is also the
+default). Symptom: `RuntimeError: indices should be either on cpu or on the
+same device as the indexed tensor (cuda:1)` inside
+`EmbeddingLayer.forward`/`vocab_embed`. **Workaround** (used for all
+`cuda:1`-targeted workers below): set `CUDA_VISIBLE_DEVICES=1` and pass
+`--device cuda:0` -- within the restricted-visibility process, `cuda:0` now
+refers to the physical second GPU, and the bare `"cuda"` string resolves
+correctly since it's the only visible device. The bug itself is unfixed in
+`generate_samples_setflow_budget.py`.
+
+## P15-B follow-up (in progress, not final)
+
+Two continuations resumed from the verified `policy_step1400.pt` (sha256
+`9e6e4f432a136784c5512df236919346c4c6b640796e8ae4db11be51ae29eecc`), each
+extending to 2400 total optimizer steps (1200 groups) with everything else
+unchanged except the entropy-floor hinge: `hf085` keeps `h_floor=0.85`
+(control, continuing the production setting) and `hf086` raises it to
+`0.86`. Both confirmed resuming correctly (restored `group_count=700`,
+`optimizer_step_count=1400`, schedule extended from 750 to 1200 groups) and
+resolving their own run's `reward.h_floor` fresh on every restart (verified
+synthetically: identical NLL/repetition, `h=0.855` -> raising the floor from
+0.85 to 0.86 reduces reward by exactly 0.16 at `lambda_h=32`, matching
+`-lambda_h * (0.86 - 0.855)`).
+
+`hf086` (h_floor=0.86) completed cleanly at step2400. `hf085` (h_floor=0.85,
+sharing GPU0 with an external tenant job, hence slower) is still running as
+of this entry.
+
+N=1000 eval of `hf086`'s final checkpoint (`policy_step2400.pt`, same seeds
+1234-2233, same 5 reference subsets as above):
+
+| step | clean GenPPL | FLM GenPPL | filtered entropy | rep-4gram | MAUVE mean (sample SD) |
+|---|---|---|---|---|---|
+| hf086 step2400 (h_floor=0.86) | 119.12 | 79.49 | 4.145 | 0.17% | 0.681 (0.044) |
+
+hf086 step2400 beats step1300 and step1500 on both GenPPL variants and is a
+close second to step1400 (the current best), with healthy entropy/rep4 --
+no collapse or reward hacking from the higher floor. On MAUVE, though, it
+trails both step1300 (0.742) and step1400 (0.749), so the higher floor has
+not yet produced a checkpoint that beats the established best outright.
+**This is not the real control comparison** -- `hf085` (h_floor=0.85,
+continued from the same step1400 checkpoint under the same extra 1000
+steps) is the correct baseline for isolating the floor's effect, and it has
+not finished. A full writeup (`docs/p15b_entropy_floor.md`) with the
+matched hf085-vs-hf086 comparison, screening across intermediate
+checkpoints, and a locked finalist evaluation is still pending.
 
 ## Reproduction
 
