@@ -1,0 +1,11 @@
+defaults:
+  - setflow
+  - _self_
+
+_target_: src.denoiser.conditional_setflow.ConditionalSetFlow
+config:
+  _target_: src.denoiser.conditional_setflow.ConditionalSetFlowConfig
+  length: 192
+  ordering_horizon: 192
+  target_capacity: 96
+  order_grid_steps: 96
